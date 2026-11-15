@@ -809,7 +809,15 @@ def cleanup(router, log, deadline=None, rounds=2):
     if k.recheck and not (deadline and time.perf_counter() > deadline):
         # the finished board, worst routes first: a way that is clear now is taken
         t1 = time.perf_counter()
+        was = set(router.routes)
         changed = router.recheck(layersFor, winPadsFor, lambda c: viaMmFor(c, k), top=k.recheckTop)
+        # the routes it laid missed the straightening and via tidying passes above
+        for rid in [rid for rid in router.routes if rid not in was]:
+            c = router.routes[rid].conn if rid in router.routes else None
+            if c is not None and c.kind in ("sig", "pwr") and c.b is not None:
+                router.improve(rid, layersFor(c), winPadsFor(c), viaMmFor(c, k), straighten=True)
+        if changed:
+            router.tidyVias()
         cut = router.chamferCorners() if changed else 0
         log(f"quality re-check: {len(changed)} routes laid again in {time.perf_counter() - t1:.1f}s"
             + "".join(f"; {n} {a}->{b} {v0} vias {l0:.1f} mm -> {v1} vias {l1:.1f} mm"
