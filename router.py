@@ -1453,10 +1453,12 @@ class Router:
         at the pad, as two connections drawn on to one pad from the same side do (the
         lte-tracker v3 board's USB_VDD at Q4.2, +1V1 at C2.1). A person ends the second one
         on the first: the piece before the last leg runs on, in a straight line, until it
-        meets that track square on. Failing that, a last leg that lies wholly inside the
-        pad is dropped (the end then stays on the pad's copper, short of its centre).
+        meets that track square on, or else the last leg turns to meet it square on (a
+        route that comes straight off a via, the lte-tracker v3 board's USB_DM at U14.4).
+        Failing that, a last leg that lies wholly inside the pad is dropped (the end then
+        stays on the pad's copper, short of its centre).
         Returns (pts, widths, owner), owner what the end now lands on."""
-        if owner is None or owner.kind != "pad" or len(pts) < 3 or widths is None:
+        if owner is None or owner.kind != "pad" or len(pts) < 2 or widths is None:
             return pts, widths, owner
         c = owner.pad.center
         if math.dist(pts[-1], c) > 1e-4:
@@ -1480,28 +1482,47 @@ class Router:
                 sharp.append((it, far, u))
         if not sharp:
             return pts, widths, owner
-        P, prev = pts[-2], pts[-3]
-        h = unitv(prev, P)
+        P, prev = pts[-2], (pts[-3] if len(pts) >= 3 else None)
+        h = unitv(prev, P) if prev is not None else None
         inside = owner.geom.buffer(-1e-3)
-        for it, far, u in sharp:
-            if h is None or abs(h[0] * u[0] + h[1] * u[1]) > 1e-6:
-                continue   # the piece would meet the track at a slant, not square on
-            X = self.lineCross(prev, P, c, far)
-            if X is None or (X[0] - P[0]) * h[0] + (X[1] - P[1]) * h[1] <= 1e-6:
-                continue   # behind the bend
+
+        def onSpoke(X, far, u):
             t = (X[0] - c[0]) * u[0] + (X[1] - c[1]) * u[1]
-            if t <= 1e-4 or t > math.dist(c, far) + 1e-6:
-                continue   # not on that track
-            X = (round(X[0], 6), round(X[1], 6))
-            inPad = inside.contains(Point(X))
-            if conn.amps > 0 and not inPad:
-                continue   # current lands on its own pad, never on a tap (search's okLand)
-            if not self.segOk(conn, layer, prev, X, widths[-2], rule):
-                continue
-            return pts[:-2] + [X], widths[:-1], (owner if inPad else it)
-        if inside.contains(Point(P)):
+            return 1e-4 < t <= math.dist(c, far) + 1e-6
+
+        def join(extendOnly):
+            for it, far, u in sharp:
+                cands = []
+                # the piece before the last leg runs on to the track, square on
+                if extendOnly and h is not None and abs(h[0] * u[0] + h[1] * u[1]) < 1e-6:
+                    X = self.lineCross(prev, P, c, far)
+                    if X is not None and (X[0] - P[0]) * h[0] + (X[1] - P[1]) * h[1] > 1e-6:
+                        cands.append((X, True))
+                # or the last leg turns to meet it square on (no shorter than MIN_LEG)
+                t = (P[0] - c[0]) * u[0] + (P[1] - c[1]) * u[1]
+                X = (c[0] + u[0] * t, c[1] + u[1] * t)
+                if not extendOnly and math.dist(P, X) >= self.MIN_LEG and self.octilinear(P, X) and \
+                        not self.sharp(self.heading(prev, P) if prev is not None else None, self.heading(P, X)):
+                    cands.append((X, False))
+                for X, extend in cands:
+                    if not onSpoke(X, far, u):
+                        continue   # not on that track
+                    X = (round(X[0], 6), round(X[1], 6))
+                    inPad = inside.contains(Point(X))
+                    if conn.amps > 0 and not inPad:
+                        continue   # current lands on its own pad, never on a tap (search's okLand)
+                    if extend:
+                        if self.segOk(conn, layer, prev, X, widths[-2], rule):
+                            return pts[:-2] + [X], widths[:-1], (owner if inPad else it)
+                    elif self.segOk(conn, layer, P, X, widths[-1], rule):
+                        return pts[:-1] + [X], list(widths), (owner if inPad else it)
+            return None
+        done = join(True)
+        if done is not None:
+            return done
+        if len(pts) >= 3 and inside.contains(Point(P)):
             return pts[:-1], widths[:-1], owner
-        return pts, widths, owner
+        return join(False) or (pts, widths, owner)
 
     # ---- commit ------------------------------------------------------------------------
     def buildItems(self, conn, res, rid):

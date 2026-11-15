@@ -10,7 +10,9 @@ routes of a net do not leave one pad's centre less than 90 degrees apart.
    the south and turns NE into P's centre: 45 degrees from the first (lte-tracker v3:
    USB_VDD at Q4.2, +1V1 at C2.1). It runs on north instead and ends on the first track,
    square on, outside the pad; the track it ends on is what it lands on.
-3. offSpoke: the first track leaves SE; the second runs E and turns N for a last leg
+3. offSpoke: a route comes straight off a via on to P's centre, from the SW (USB_DM at
+   U14.4): it turns to meet the first track square on instead.
+4. offSpoke: the first track leaves SE; the second runs E and turns N for a last leg
    inside the pad (VBUS_DET at R24.2). It cannot meet the SE track square on, so the
    leg inside the pad is dropped: the route ends on the pad's copper.
 """
@@ -142,7 +144,12 @@ if __name__ == "__main__":
                              padItem(r, "P"))
     check(o2.kind == "pad" and same[-1] == (10.0, 10.0), "a last leg square to the first track stays")
 
-    # 3. the first track leaves S's centre SE; a second comes in E and turns N in the pad
+    # 3. straight off a via (a run of one piece) on to P's centre from the SW
+    new, w, owner = r.offSpoke(conn, F, [(9.0, 11.0), (10.0, 10.0)], [0.2], rule, padItem(r, "P"))
+    check(new == [(9.0, 11.0), (9.0, 10.0)] and len(w) == 1 and owner.kind == "track",
+          f"off a via: north on to the first track ({new})")
+
+    # 4. the first track leaves S's centre SE; a second comes in E and turns N in the pad
     lay(r, "C", "S", "T", [(16.0, 10.0), (17.5, 11.5)])
     conn = Conn(92, "C", pad["U"], pad["S"], "sig")
     pts = [(14.5, 10.1), (16.0, 10.1), (16.0, 10.0)]
