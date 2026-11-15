@@ -1520,7 +1520,8 @@ class Router:
         done = join(True)
         if done is not None:
             return done
-        if len(pts) >= 3 and inside.contains(Point(P)):
+        # the end left on the pad must have its whole end cap on the pad's copper
+        if len(pts) >= 3 and owner.geom.buffer(-widths[-2] / 2).contains(Point(P)):
             return pts[:-1], widths[:-1], owner
         return join(False) or (pts, widths, owner)
 
