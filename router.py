@@ -1152,6 +1152,13 @@ class Router:
         return (0 if abs(dx) < 1e-6 else (1 if dx > 0 else -1),
                 0 if abs(dy) < 1e-6 else (1 if dy > 0 else -1))
 
+    @staticmethod
+    def sharp(h1, h2):
+        """Whether going on along heading h2 after h1 is a turn of more than 90 degrees (an
+        acute corner in the copper). Either may be None (no piece there)."""
+        return h1 is not None and h2 is not None and h1 != (0, 0) and h2 != (0, 0) \
+            and h1[0] * h2[0] + h1[1] * h2[1] < 0
+
     def segOk(self, conn, layer, p, q, width, rule):
         it = self.trackItem(conn.net, layer, p, q, width, rule.clearance, 0)
         return not self.check(it)
@@ -1190,6 +1197,12 @@ class Router:
                         score -= 1
                     cands.append((score, path))
                 for _, path in sorted(cands, key=lambda c: c[0]):
+                    # a shortcut must not fold back on the piece before it or the one after
+                    # it: a straight across a U turn's corner meets the far leg at 45 degrees
+                    # (the lte-tracker v3 board's XIN at U1.20)
+                    if self.sharp(incoming, self.heading(path[0], path[1])) or \
+                            self.sharp(self.heading(path[-2], path[-1]), outgoing):
+                        continue
                     if kidx == 0 and onTrack[0] and math.dist(path[0], path[1]) < self.MIN_LEG:
                         continue
                     if j == len(pts) - 1 and onTrack[1] and math.dist(path[-2], path[-1]) < self.MIN_LEG:
