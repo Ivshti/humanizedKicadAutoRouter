@@ -2014,16 +2014,17 @@ class Router:
         a, b = conn.a, conn.b
         return 0 if set(a.layers) & set(b.layers) else 1
 
-    def badness(self, rid):
+    def badness(self, rid, viaMm=None):
         """How far a route is from the obvious one, in mm of track: each via beyond the
-        fewest its pads need priced as the via cleanup prices it, plus the length beyond
-        the straight line between its pads. (badness, vias, length)."""
+        fewest its pads need priced as the via cleanup prices it (viaMm: the connection's
+        own via price, power's being higher), plus the length beyond the straight line
+        between its pads. (badness, vias, length)."""
         r = self.routes[rid]
         c = r.conn
         items = [self.sp.items[i] for i in r.items]
         length = sum(math.dist(*it.pts) for it in items if it.kind == "track")
         nVia = sum(1 for it in items if it.kind == "via")
-        extra = max(0, nVia - self.minVias(c)) * self.k.viaMm * self.k.viaCleanupMult
+        extra = max(0, nVia - self.minVias(c)) * (viaMm or self.k.viaMm) * self.k.viaCleanupMult
         return extra + max(0.0, length - math.dist(c.a.center, c.b.center)), nVia, length
 
     def recheck(self, layersOf, winPadsOf, viaMmOf, top=30, maxRoutes=6, only=None):
@@ -2043,7 +2044,7 @@ class Router:
             c = r.conn
             if c.kind not in ("sig", "pwr") or c.b is None or r.paired or not hasattr(c.b, "layers"):
                 continue
-            bad, nVia, length = self.badness(rid)
+            bad, nVia, length = self.badness(rid, viaMmOf(c))
             if nVia > self.minVias(c) or length > 1.5 * math.dist(c.a.center, c.b.center) + 1.0:
                 cands.append((bad, rid))
         changed = []
@@ -2055,7 +2056,7 @@ class Router:
             if len(group) > maxRoutes or any(self.routes[g].paired for g in group):
                 continue
             c = r.conn
-            before = sum(self.badness(g)[0] for g in group)
+            before = sum(self.badness(g, viaMmOf(self.routes[g].conn))[0] for g in group)
             was = self.badness(rid)[1:]
             old = [self.routes[g] for g in group]
             for o in old:
@@ -2081,7 +2082,7 @@ class Router:
                 if nr is not None:
                     new.append(nr.rid)
             if ok and all(self.connected(o.conn) for o in old):
-                after = sum(self.badness(g)[0] for g in new)
+                after = sum(self.badness(g, viaMmOf(self.routes[g].conn))[0] for g in new)
                 if after < before - 0.3:
                     nr = self.routes.get(c.rid)
                     now = self.badness(c.rid)[1:] if nr is not None else (0, 0.0)
