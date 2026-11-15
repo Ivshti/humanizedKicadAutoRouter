@@ -444,7 +444,7 @@ No two tracks meet at less than 90°: where a second track would leave a pad's
 centre less than 90° from one already there, it ends on that track instead,
 square on, or, when its last leg lies inside the pad, on the pad's copper short
 of the centre. Pulling a route tight never turns it back by more than 90°, and
-never takes it under a body or across thermal spokes the search went round.
+never takes it under a body the search went round.
 Signal tracks use the width of your Default net class.
 
 ---

@@ -1199,12 +1199,12 @@ class Router:
         return not self.check(it)
 
     def conventionsOk(self, conn, layer, pts):
-        """Whether a polyline keeps to the conventions the search raster holds a route to
-        and the exact check does not know: no track under a module or antenna body (but
-        its own pinned module's, and within escapeMm of its own pads) and none across a
-        ground pad's thermal spokes (thermalHard; but within 0.3 mm of its own pads). A
-        shortcut that passes the exact check can otherwise cut straight under a module
-        the search went round."""
+        """Whether a polyline keeps out from under a module or antenna body, as the search
+        raster holds a route to and the exact check does not know (but its own pinned
+        module's, and within escapeMm of its own pads). A shortcut that passes the exact
+        check can otherwise cut straight under a module the search went round. (Thermal
+        spoke corridors are left out on purpose: shortcuts have always crossed them, and
+        holding every route to them made the copper visibly less tidy.)"""
         if conn.net in self.planeNets or len(pts) < 2:
             return True
         sp, g = self.sp, self.k.grid
@@ -1217,12 +1217,13 @@ class Router:
             ii = np.clip(np.rint((ys - sp.y0) / g).astype(int), 0, sp.H - 1)
             jj = np.clip(np.rint((xs - sp.x0) / g).astype(int), 0, sp.W - 1)
             body = self.bodyKeep[layer, ii, jj]
-            if own and body.any():
+            if not body.any():
+                continue
+            if own:
                 body = self.otherBody(own, layer, ii, jj)
-            therm = (self.thermalCost[layer, ii, jj] > 0) if self.k.thermalHard else np.zeros(n, bool)
-            for k in np.flatnonzero(body | therm):
+            for k in np.flatnonzero(body):
                 d = min((pd.poly.distance(Point(xs[k], ys[k])) for pd in pads), default=1e3)
-                if (body[k] and d >= self.k.escapeMm) or (therm[k] and d >= 0.3):
+                if d >= self.k.escapeMm:
                     return False
         return True
 
@@ -1250,9 +1251,9 @@ class Router:
         The exact check knows nothing of the search's conventions, nor of the angle a
         shortcut makes with the pieces round it. When the greedy result turns back by more
         than 90 degrees anywhere (a straight across a U turn's corner meeting the far leg
-        at 45 degrees: the lte-tracker v3 board's XIN at U1.20), or cuts under a body or
-        across thermal spokes the search went round (conventionsOk), the run is pulled
-        again with every shortcut held to both; otherwise the greedy result stands."""
+        at 45 degrees: the lte-tracker v3 board's XIN at U1.20), or cuts under a body the
+        search went round (conventionsOk), the run is pulled again with every shortcut
+        held to both; otherwise the greedy result stands."""
         out, widths = self.pullTightOnce(conn, layer, pts, wide, rule, before, after, onTrack, False)
         hs = ([before] if before is not None else []) + \
             [self.heading(a, b) for a, b in zip(out, out[1:]) if a != b] + ([after] if after is not None else [])
