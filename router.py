@@ -2094,7 +2094,10 @@ class Router:
 
     def stubToPad(self, r, via, layer, maxLen):
         """The route's tracks on `layer` from the via to a pad of its net, when they get
-        there in at most three pieces without branching and within maxLen mm."""
+        there in at most three pieces without branching and within maxLen mm. Pieces of the
+        route that go on inside that pad (the leg on to its centre) belong to the stub too:
+        moving the via without them would leave them behind as a spur in the pad. Returns
+        (pad, chain, end, inPad), inPad the number of those last pieces."""
         cur, chain, seen, length = via.pts[0], [], set(), 0.0
         for _ in range(3):
             ts = self.tracksAt(r, cur, layer, seen)
@@ -2109,7 +2112,20 @@ class Router:
             cur = t.pts[1] if math.dist(t.pts[0], cur) < 1e-4 else t.pts[0]
             pad = self.padUnder(r.conn.net, layer, cur)
             if pad is not None:
-                return pad, chain, cur
+                inPad = 0
+                for _ in range(3):
+                    more = self.tracksAt(r, cur, layer, seen)
+                    if len(more) != 1:
+                        break
+                    t = more[0]
+                    nxt = t.pts[1] if math.dist(t.pts[0], cur) < 1e-4 else t.pts[0]
+                    if self.padUnder(r.conn.net, layer, nxt) is not pad:
+                        break
+                    chain.append(t)
+                    seen.add(t.iid)
+                    inPad += 1
+                    cur = nxt
+                return pad, chain, cur, inPad
         return None
 
     def tidyVias(self, maxLen=3.0):
@@ -2131,10 +2147,13 @@ class Router:
                     st = self.stubToPad(r, via, layer, maxLen)
                     if st is None:
                         continue
-                    pad, chain, end = st
-                    if any(self.joinedByOthers(t, r) for t in chain):
-                        continue
+                    pad, chain, end, inPad = st
                     ctr = pad.center
+                    # the leg on to the pad's centre may meet other copper of the net there:
+                    # the moved stub ends on the centre too, so that joint stays
+                    if any(self.joinedByOthers(t, r, besides=ctr if k >= len(chain) - inPad else None)
+                           for k, t in enumerate(chain)):
+                        continue
                     v = via.pts[0]
                     if len(chain) == 1 and math.dist(end, ctr) < 1e-4 and self.octilinear(ctr, v):
                         continue
@@ -3289,11 +3308,18 @@ class Router:
                           for t in partner))
         return near >= 0.5 * n
 
-    def joinedByOthers(self, it, r):
-        """Whether copper of the same net that is not route r's touches track piece it."""
+    def joinedByOthers(self, it, r, besides=None):
+        """Whether copper of the same net that is not route r's touches track piece it
+        (`besides`: a point, a pad's centre; copper that touches the piece only there, within
+        two widths of it, does not count)."""
         own = set(r.items)
+        geom = it.geom
+        if besides is not None:
+            geom = geom.difference(Point(besides).buffer(2 * it.width))
+            if geom.is_empty:
+                return False
         return any(o.iid not in own and o.net == it.net and o.kind in ("track", "via")
-                   and o.geom.intersects(it.geom)
+                   and o.geom.intersects(geom)
                    for o in self.sp.query(it.layers, it.geom.bounds))
 
     def underBody(self, item, layer):
