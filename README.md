@@ -91,7 +91,7 @@ Knobs worth knowing:
 | `fanoutParts` | `caps-ics` | which ground pads get their own via: `all`; `caps-ics` (capacitors and multi-pin parts other than connectors; a resistor's, diode's or connector's ground pad takes the pour, and gets a via only when the pour misses it); or `none` (every ground pad takes the pour and stitching feeds the pour; the router draws no ground track). With `none`, a pad the pour misses after routing is listed in the log for you to decide; see `gndRepair`. Pads of other plane nets (a supply plane) always get their via, since nothing pours them on the outer layers |
 | `gndRepair` | `report` | with `fanoutParts=none`, what happens to a ground pad the pour misses after routing. `report`: it is listed in the log and nothing is added. `join`: it is joined, in this order: a passive's or connector's pad by a short track to the nearest stitched pour on its layer; a chip's exposed pad by a via inside it; a chip's pin by a via inside its pin ring; and only as a last resort by a via beside the pad, 0.5 mm clear of every pad. The log says which pads got what. A pad often misses the pour only because a route of this run passes it, a route you may still reject, which is why `report` is the default |
 | `viaPadGapMm` | `0.2` | bare board kept between any via's ring and any pad's edge, its own net's pads included, so no via lands in or against a pad. Ground fanout vias use `fanoutViaGapMm` instead. Inside a ball grid's courtyard only the design rules' clearance applies: a via between balls is how a BGA is fanned out |
-| `hopMaxMm` | `6.0` | a route that drops to the other layer and comes straight back up within this length is re-laid on its own layer, dropping both vias, wherever that fits |
+| `hopMaxMm` | `6.0` | a route that drops to the other layer and comes straight back up within this length is re-laid on its own layer, dropping both vias, wherever that fits; a short run that only joins two other layers (an inner layer to the top by way of the bottom) is re-laid on one of them, dropping one via |
 | `fanoutViaGapMm` | 0.25 | bare board kept between a ground fanout via and any pad edge, its own pad included |
 | `fanoutInsideMult` | 3 | how much more a fanout pays where its via does not belong: inside a small part's outline (so the via lands on the far side from its other pads), or in the band just outside a chip's ring of pins, where the wiring to its other pins arrives (so the via goes inside the ring, under the body) |
 | `thermalHard` | `true` | other nets may not cross the path of a ground pad's thermal spokes (except within 0.3 mm of their own pads); `false` makes it only a cost (`thermalPenalty`) |
@@ -99,6 +99,7 @@ Knobs worth knowing:
 | `stitchPitchMm` | 4 | spacing of the stitching grid in open pour |
 | `stitchPerIsland` | 2 | vias (or through-hole ground pads) every piece of outer pour gets, so none hangs on pad thermals alone |
 | `stitchPadGapMm` | 0.5 | bare board between a stitching or return via and any pad |
+| `recheck` | `true` | last of the tidying passes: the worst routes (extra vias, long detours) are searched again on the finished board and kept only when better; see step 8 below. `recheckTop` (30) sets how many |
 | `blockLayer` | `free` | `own`: wiring inside a block stays on its parts' layer, and the other outer layer is left for the links between blocks. A connection that cannot be routed that way may use the other layer |
 
 Progress is printed as it goes. The last line is the DRC result, for example
@@ -224,7 +225,9 @@ check the following.
    via goes through it.
 9. **Big modules and connectors** (courtyard of 40 mm² or more): no foreign
    track goes under their bodies on their side. Their own pins can still
-   escape outward. Vias may go under them wherever their pads leave room, as
+   escape outward, and a module with pins of its own under its body (an LGA
+   module's inner rows, a ball grid, a connector's contacts) lets its own nets
+   run under it, in the lanes between its pads. Vias may go under them wherever their pads leave room, as
    designers place them; draw a keep-out zone where you want none.
 10. **Fiducials (`FID…`) and mounting holes (`H…`)** are left alone.
 11. **Differential pairs** are found by name: `X_DP`/`X_DN`, `X_P`/`X_N`,
@@ -384,7 +387,12 @@ It follows the order a person uses:
    the stub leaves the pad's centre in a straight line, along the pad's long
    axis when it can. Right-angle corners (a square corner, or a V of two
    diagonals) are cut into two 45-degree bends, as deep into the corner as
-   clearance allows. Anything a tidying pass left apart is routed again.
+   clearance allows. Then the quality re-check: every connection is scored by
+   its vias beyond the fewest its pads need and its length beyond the straight
+   line, and the worst are ripped (with the taps hanging off them) and searched
+   again against the finished board, first on their pads' layer with no via;
+   a new route is kept only if the group is better and joined. Anything a
+   tidying pass left apart is routed again.
 9. **Length matching.** The shorter net of each differential pair gets a few
    tall trapezoid bumps on its longest straight runs until the pair is within
    its skew budget. Each bump is checked against the finished board before it
@@ -417,8 +425,9 @@ It follows the order a person uses:
 13. **Check and repair.** KiCad's DRC runs on the saved board, with the zones
     refilled the way KiCad refills them. A ground pad
     that the pour could not reach is then given a fanout via after all, pushing
-    other wiring aside, and the board is written and checked again. The last
-    DRC result is what is reported.
+    other wiring aside (the routes pushed aside get the quality re-check), and
+    the board is written and checked again. The last DRC result is what is
+    reported.
 
 Throughout, signal tracks are drawn to run one clearance away from existing
 wiring. Tracks pack together the way a person nudges them, and the space left
@@ -429,6 +438,11 @@ not a short stub away from the bend. Each piece of a route is pulled
 straight after the search: a stair-step the grid produced becomes one straight
 run plus one 45° leg, with the bend placed where the route already turns, and
 every track ends on the centre of its pad, entering along the pad's long axis.
+No two tracks meet at less than 90°: where a second track would leave a pad's
+centre less than 90° from one already there, it ends on that track instead,
+square on, or, when its last leg lies inside the pad, on the pad's copper short
+of the centre. Pulling a route tight never turns it back by more than 90°, and
+never takes it under a body or across thermal spokes the search went round.
 Signal tracks use the width of your Default net class.
 
 ---
