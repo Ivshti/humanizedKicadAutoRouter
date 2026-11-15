@@ -1585,33 +1585,53 @@ class Router:
 
         def clean(pts):
             return all(self.octilinear(a, b) and math.dist(a, b) > 1e-6 for a, b in zip(pts, pts[1:]))
-        # a hop: down a layer and back up within hopMaxMm, where staying would do
+        def merge(layer, pts, widths):
+            segs = [(a, b, w) for a, b, w in zip(pts, pts[1:], widths) if a != b]
+            if not segs:
+                return [layer, pts[:1], []]
+            return [layer, [segs[0][0]] + [b for _, b, _ in segs], [w for _, _, w in segs]]
+
+        def foldsBack(before, path, after):
+            """Whether the link turns more than 90 degrees from the piece it continues from
+            (the end of `before`) or into the one it goes on to (the start of `after`)."""
+            hs = [self.heading(before[-2], before[-1])] if len(before) >= 2 else []
+            hs += [self.heading(a, b) for a, b in zip(path, path[1:]) if a != b]
+            hs += [self.heading(after[0], after[1])] if len(after) >= 2 else []
+            return any(self.sharp(h1, h2) for h1, h2 in zip(hs, hs[1:]))
+        # a hop: down a layer and back up within hopMaxMm, where staying would do. With an
+        # inner signal layer a short run can also join two other layers (In2.Cu to F.Cu by
+        # way of 0.9 mm of B.Cu, the lte-tracker v3 board's USB_DM_R): through vias join
+        # every layer, so the link goes on either end's own layer and one via does
         k = 0
         while k + 2 < len(tight):
             la, A, wa = tight[k]
             lm, Mp, wm = tight[k + 1]
             lc, C, wc = tight[k + 2]
             hop = sum(math.dist(a, b) for a, b in zip(Mp, Mp[1:]))
-            if la == lc and A and C and hop < self.k.hopMaxMm:
+            if A and C and hop < self.k.hopMaxMm:
                 P, Q = A[-1], C[0]
+                w = min(wa[-1] if wa else rule.width, wc[0] if wc else rule.width)
                 link = None
-                for corner in self.legs(P, Q):
-                    path = [P, Q] if corner is None else [P, corner, Q]
-                    w = min(wa[-1] if wa else rule.width, wc[0] if wc else rule.width)
-                    if P == Q or segsOk(la, path, [w] * (len(path) - 1)):
-                        link = (path, w)
+                for lyr in ((la,) if la == lc else (lc, la)):
+                    before = A if lyr == la else [P]
+                    after = C if lyr == lc else [Q]
+                    for corner in self.legs(P, Q):
+                        path = [P, Q] if corner is None else [P, corner, Q]
+                        if (P == Q or segsOk(lyr, path, [w] * (len(path) - 1))) \
+                                and not foldsBack(before, path, after):
+                            link = (lyr, path)
+                            break
+                    if link is not None:
                         break
                 if link is not None:
-                    path, w = link
-                    merged = A + path[1:] + C[1:]
-                    widths = list(wa) + [w] * (len(path) - 1) + list(wc)
-                    segs = [(a, b, w) for a, b, w in zip(merged, merged[1:], widths) if a != b]
-                    if segs:
-                        merged = [segs[0][0]] + [b for _, b, _ in segs]
-                        widths = [w for _, _, w in segs]
+                    lyr, path = link
+                    lw = [w] * (len(path) - 1)
+                    if la == lc:
+                        tight[k:k + 3] = [merge(la, A + path[1:] + C[1:], list(wa) + lw + list(wc))]
+                    elif lyr == lc:
+                        tight[k:k + 3] = [[la, A, wa], merge(lc, path + C[1:], lw + list(wc))]
                     else:
-                        merged, widths = merged[:1], []
-                    tight[k:k + 3] = [[la, merged, widths]]
+                        tight[k:k + 3] = [merge(la, A + path[1:], list(wa) + lw), [lc, C, wc]]
                     continue
             k += 1
         for k in range(len(tight) - 1):
