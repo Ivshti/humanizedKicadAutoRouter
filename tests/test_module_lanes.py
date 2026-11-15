@@ -10,6 +10,10 @@ every track kept out from under the body except within escapeMm of its own pads,
 had no way on F.Cu (on the v3 board SIM_CLK dropped to In2/F.Cu with 4 vias, where the
 owner ran it under the modem on B.Cu with none). OTH, which is not U1's, still has no
 way under U1.
+
+Then the north wall leaves a lane along the board edge: OTH is routed round U1 that way,
+and pulling the route tight must not cut straight under U1 (the exact check knows nothing
+of bodies; the shortcut went under the module the search had gone round).
 """
 import json
 import os
@@ -48,7 +52,7 @@ def addPad(fp, net, num, centre, size):
     fp.Add(pd)
 
 
-def build(path):
+def build(path, northLane=False):
     b = pcbnew.BOARD()
     names = ["SIG", "OTH", "W"] + [f"N{i}" for i in range(5, 15)] + [f"I{i}" for i in range(5, 16)]
     nets = {n: pcbnew.NETINFO_ITEM(b, n) for n in names}
@@ -80,7 +84,8 @@ def build(path):
         s.SetWidth(int(0.05 * MM))
         u1.Add(s)
     # walls of another net close the way round the module to the south and the north
-    for ref, centre, size in (("W1", (10.5, 13.2), (17.0, 0.6)), ("W2", (10.5, 1.05), (17.0, 1.5))):
+    north = ("W2", (10.5, 1.45), (17.0, 0.9)) if northLane else ("W2", (10.5, 1.05), (17.0, 1.5))
+    for ref, centre, size in (("W1", (10.5, 13.2), (17.0, 0.6)), north):
         fp = pcbnew.FOOTPRINT(b)
         fp.SetReference(ref)
         b.Add(fp)
@@ -127,6 +132,20 @@ if __name__ == "__main__":
     oth = Conn(2, "OTH", pad[("O1", "OTH")], pad[("O2", "OTH")], "sig")
     st, _ = r.route(oth, [F])
     check(st == "fail", f"OTH, not U1's net, does not pass under U1 ({st})")
+    # with a lane round the north of U1
+    path = os.path.join(tempfile.mkdtemp(), "n.kicad_pcb")
+    board = build(path, northLane=True)
+    model = loadModel(board, path.replace(".kicad_pcb", ".kicad_pro"))
+    model.planes = {}
+    r = Router(model, Knobs(), lambda m: None)
+    pad = {(p.ref, p.net): p for p in r.m.pads}
+    oth = Conn(2, "OTH", pad[("O1", "OTH")], pad[("O2", "OTH")], "sig")
+    st, route = r.route(oth, [F])
+    check(st == "ok" and route is not None, f"OTH goes round U1 by the north lane ({st})")
+    if route is not None:
+        under = [r.sp.items[i].pts for i in route.items if r.sp.items[i].kind == "track"
+                 and r.sp.items[i].geom.intersects(box(4.2, 2.2, 15.8, 11.8))]
+        check(not under, f"pulled tight, it still does not cut under U1 ({under})")
     if FAILS:
         print(f"FAIL: {len(FAILS)} checks")
         sys.exit(1)

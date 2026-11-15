@@ -1187,6 +1187,44 @@ class Router:
         it = self.trackItem(conn.net, layer, p, q, width, rule.clearance, 0)
         return not self.check(it)
 
+    def conventionsOk(self, conn, layer, pts):
+        """Whether a polyline keeps to the conventions the search raster holds a route to
+        and the exact check does not know: no track under a module or antenna body (but
+        its own pinned module's, and within escapeMm of its own pads) and none across a
+        ground pad's thermal spokes (thermalHard; but within 0.3 mm of its own pads). A
+        shortcut that passes the exact check can otherwise cut straight under a module
+        the search went round."""
+        if conn.net in self.planeNets or len(pts) < 2:
+            return True
+        sp, g = self.sp, self.k.grid
+        own = {p.ref for p in (conn.a, conn.b) if p is not None} & self.pinnedBodies
+        pads = [p for p in (conn.a, conn.b) if p is not None and hasattr(p, "poly")]
+        for a, b in zip(pts, pts[1:]):
+            n = max(2, int(math.dist(a, b) / g) + 2)
+            xs = np.linspace(a[0], b[0], n)
+            ys = np.linspace(a[1], b[1], n)
+            ii = np.clip(np.rint((ys - sp.y0) / g).astype(int), 0, sp.H - 1)
+            jj = np.clip(np.rint((xs - sp.x0) / g).astype(int), 0, sp.W - 1)
+            body = self.bodyKeep[layer, ii, jj]
+            if own and body.any():
+                body = self.otherBody(own, layer, ii, jj)
+            therm = (self.thermalCost[layer, ii, jj] > 0) if self.k.thermalHard else np.zeros(n, bool)
+            for k in np.flatnonzero(body | therm):
+                d = min((pd.poly.distance(Point(xs[k], ys[k])) for pd in pads), default=1e3)
+                if (body[k] and d >= self.k.escapeMm) or (therm[k] and d >= 0.3):
+                    return False
+        return True
+
+    def otherBody(self, own, layer, ii, jj):
+        """Of these cells, those under a body on layer that is not one of `own`."""
+        out = np.zeros(len(ii), bool)
+        for ref, side, (i0, j0, i1, j1), mask in self.bodyRasters:
+            if ref in own or side != layer:
+                continue
+            inside = (ii >= i0) & (ii < i1) & (jj >= j0) & (jj < j1)
+            out[inside] |= mask[ii[inside] - i0, jj[inside] - j0]
+        return out
+
     def pathOk(self, conn, layer, pts, width, rule):
         return all(a == b or self.segOk(conn, layer, a, b, width, rule) for a, b in zip(pts, pts[1:]))
 
@@ -1231,7 +1269,7 @@ class Router:
                         continue
                     if j == len(pts) - 1 and onTrack[1] and math.dist(path[-2], path[-1]) < self.MIN_LEG:
                         continue
-                    if not self.pathOk(conn, layer, path, wj, rule):
+                    if not self.pathOk(conn, layer, path, wj, rule) or not self.conventionsOk(conn, layer, path):
                         continue
                     # a shortcut out of a neck must not carry the neck's width past it
                     if not wideHere and any(width(a, b, False) < rule.width - 1e-6
