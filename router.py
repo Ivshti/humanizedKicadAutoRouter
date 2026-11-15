@@ -486,6 +486,8 @@ class Router:
         self.bodyKeep = np.zeros((self.NL, sp.H, sp.W), bool)
         self.bodyViaKeep = np.zeros((sp.H, sp.W), bool)
         self.bodies = []
+        self.bodyRasters = []    # (ref, side, win, mask) per body, as self.bodies
+        self.pinnedBodies = set()   # refs of modules their own nets may pass under
         for fp in self.m.footprints.values():
             crt = fp.courtyard
             if crt is None or crt.is_empty:
@@ -501,10 +503,17 @@ class Router:
                 continue
             self.bodies.append((fp.ref, fp.side, body))
             win, mask = sp.rasterMask(body)
+            self.bodyRasters.append((fp.ref, fp.side, win, mask))
             i0, j0, i1, j1 = win
             self.bodyKeep[fp.side, i0:i1, j0:j1] |= mask
             if antenna:
                 self.bodyViaKeep[i0:i1, j0:j1] |= mask
+            elif any(p.net and p.net not in self.planeNets and body.contains(Point(p.center))
+                     for p in self.padsOfRef.get(fp.ref, ())):
+                # a module with pins under its body (an LGA module's inner rows, a ball
+                # grid): its own nets may run under it, between its pads, the way a
+                # designer runs a module's own lines in the lanes between its pad rows
+                self.pinnedBodies.add(fp.ref)
         self.jumpChannels = self.findJumpChannels() if k.jumps else []
         self.thermalCost = np.zeros((self.NL, sp.H, sp.W), np.float32)
         for pad in self.m.nets.get("GND", []) if "GND" in self.planeNets else []:
@@ -682,7 +691,7 @@ class Router:
             if front.any():   # a keep-out: the track's edge, not its centre, stays out
                 ok &= edt(front) * g >= rule.width / 2 + m
             if not plane:
-                ok &= ~(self.bodyKeep[l, i0:i1, j0:j1] & ~escape)
+                ok &= ~(self.bodyKeepFor(conn, l, win) & ~escape)
                 if k.thermalHard:
                     ok &= ~(self.thermalCost[l, i0:i1, j0:j1] > 0) | (padDist < 0.3)
             mult = 1.0
@@ -773,6 +782,21 @@ class Router:
             ys, xs = sp.cellCenters(win)
             viaok[(xs - p[0]) ** 2 + (ys - p[1]) ** 2 < r * r] = 0
         return cost, viaok, wideOk, None
+
+    def bodyKeepFor(self, conn, l, win):
+        """Cells of win on layer l under a module or antenna body that conn's tracks stay
+        out of: every body on that side, except that of a pinned module (pinnedBodies) one
+        of conn's own pads belongs to. Tracks of other nets still keep out from under it."""
+        i0, j0, i1, j1 = win
+        keep = self.bodyKeep[l, i0:i1, j0:j1]
+        own = {p.ref for p in (conn.a, conn.b) if p is not None} & self.pinnedBodies
+        if not any(ref in own and side == l for ref, side, _, _ in self.bodyRasters):
+            return keep
+        keep = np.zeros_like(keep)
+        for ref, side, wwin, mask in self.bodyRasters:
+            if side == l and ref not in own:
+                self.blit(keep, win, wwin, mask)
+        return keep
 
     def pairBand(self, conn, rule, win, layers):
         """For a differential pair net whose partner is already routed: cells at the pair
