@@ -1237,7 +1237,22 @@ class Router:
         planned as necks may narrow. `before`/`after`: the headings the run arrives with
         and leaves in, so a shortcut's corner lands where a bend already is. `onTrack`:
         whether the run's first / last point is a T junction on another track, where the
-        piece that meets it must not be shorter than MIN_LEG."""
+        piece that meets it must not be shorter than MIN_LEG.
+
+        The exact check knows nothing of the search's conventions, nor of the angle a
+        shortcut makes with the pieces round it. When the greedy result turns back by more
+        than 90 degrees anywhere (a straight across a U turn's corner meeting the far leg
+        at 45 degrees: the lte-tracker v3 board's XIN at U1.20), or cuts under a body or
+        across thermal spokes the search went round (conventionsOk), the run is pulled
+        again with every shortcut held to both; otherwise the greedy result stands."""
+        out, widths = self.pullTightOnce(conn, layer, pts, wide, rule, before, after, onTrack, False)
+        hs = ([before] if before is not None else []) + \
+            [self.heading(a, b) for a, b in zip(out, out[1:]) if a != b] + ([after] if after is not None else [])
+        if any(self.sharp(h1, h2) for h1, h2 in zip(hs, hs[1:])) or not self.conventionsOk(conn, layer, out):
+            out, widths = self.pullTightOnce(conn, layer, pts, wide, rule, before, after, onTrack, True)
+        return out, widths
+
+    def pullTightOnce(self, conn, layer, pts, wide, rule, before, after, onTrack, careful):
         def width(a, b, wideHere):
             return rule.width if wideHere else self.pickWidth(conn, layer, a, b, rule)
         if len(pts) <= 2:
@@ -1262,17 +1277,17 @@ class Router:
                         score -= 1
                     cands.append((score, path))
                 for _, path in sorted(cands, key=lambda c: c[0]):
-                    # a shortcut must not fold back on the piece before it or the one after
-                    # it: a straight across a U turn's corner meets the far leg at 45 degrees
-                    # (the lte-tracker v3 board's XIN at U1.20)
-                    if self.sharp(incoming, self.heading(path[0], path[1])) or \
-                            self.sharp(self.heading(path[-2], path[-1]), outgoing):
+                    # careful: a shortcut must not fold back on the piece before it or the
+                    # raw piece after it
+                    if careful and (self.sharp(incoming, self.heading(path[0], path[1])) or
+                                    self.sharp(self.heading(path[-2], path[-1]), outgoing)):
                         continue
                     if kidx == 0 and onTrack[0] and math.dist(path[0], path[1]) < self.MIN_LEG:
                         continue
                     if j == len(pts) - 1 and onTrack[1] and math.dist(path[-2], path[-1]) < self.MIN_LEG:
                         continue
-                    if not self.pathOk(conn, layer, path, wj, rule) or not self.conventionsOk(conn, layer, path):
+                    if not self.pathOk(conn, layer, path, wj, rule) or \
+                            (careful and not self.conventionsOk(conn, layer, path)):
                         continue
                     # a shortcut out of a neck must not carry the neck's width past it
                     if not wideHere and any(width(a, b, False) < rule.width - 1e-6
