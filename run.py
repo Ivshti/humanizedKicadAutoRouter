@@ -806,6 +806,16 @@ def cleanup(router, log, deadline=None, rounds=2):
         was = router.coupling(lead, follow)
         if was < 0.5 and router.repairPair(lead, follow, layersFor(lead), winPadsFor(lead), viaMmFor(lead, k)):
             log(f"pair {lead.net}/{follow.net}: coupled {was:.0%} -> {router.coupling(lead, follow):.0%}")
+    if k.recheck and not (deadline and time.perf_counter() > deadline):
+        # the finished board, worst routes first: a way that is clear now is taken
+        t1 = time.perf_counter()
+        changed = router.recheck(layersFor, winPadsFor, lambda c: viaMmFor(c, k), top=k.recheckTop)
+        cut = router.chamferCorners() if changed else 0
+        log(f"quality re-check: {len(changed)} routes laid again in {time.perf_counter() - t1:.1f}s"
+            + "".join(f"; {n} {a}->{b} {v0} vias {l0:.1f} mm -> {v1} vias {l1:.1f} mm"
+                      for n, a, b, (v0, l0), (v1, l1) in changed)
+            + (f"; {cut} corners cut" if cut else ""))
+        audit(router, log, "quality re-check")
 
 
 def main():

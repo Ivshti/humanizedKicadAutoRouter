@@ -115,6 +115,9 @@ class Knobs:
     topDiagonal: str = "auto"    # the top layer's main diagonal: "/", "\\" or "auto" (planned)
     corridorShare: float = 0.75  # a corridor tile another group runs through, while it has room
     viaCleanupMult: float = 4.0  # the last cleanup pass prices vias this much higher
+    recheck: bool = True         # last: the worst routes searched again on the finished board
+                                 # (Router.recheck), kept only when better
+    recheckTop: int = 30         # how many of the worst routes that pass tries
     straightenMult: float = 4.0  # the straightening pass prices corners this much higher
     pairStartMm: float = 1.2     # a pair may start this far from the midpoint of its two pads
     joinMm: float = 6.0          # bundle members whose ends are this close share a corridor
@@ -1947,6 +1950,88 @@ class Router:
         for r in old:
             self.restore(r)
         return False
+
+    def minVias(self, conn):
+        """The fewest vias a connection between two pads needs: none when a layer has both
+        (through-hole, or two SMD pads on one side), else one."""
+        a, b = conn.a, conn.b
+        return 0 if set(a.layers) & set(b.layers) else 1
+
+    def badness(self, rid):
+        """How far a route is from the obvious one, in mm of track: each via beyond the
+        fewest its pads need priced as the via cleanup prices it, plus the length beyond
+        the straight line between its pads. (badness, vias, length)."""
+        r = self.routes[rid]
+        c = r.conn
+        items = [self.sp.items[i] for i in r.items]
+        length = sum(math.dist(*it.pts) for it in items if it.kind == "track")
+        nVia = sum(1 for it in items if it.kind == "via")
+        extra = max(0, nVia - self.minVias(c)) * self.k.viaMm * self.k.viaCleanupMult
+        return extra + max(0.0, length - math.dist(c.a.center, c.b.center)), nVia, length
+
+    def recheck(self, layersOf, winPadsOf, viaMmOf, top=30, maxRoutes=6, log=None):
+        """Quality re-check on the finished board, worst routes first: a route with vias
+        beyond what its pads need, or far longer than the straight line, is ripped with the
+        taps that hang off it and searched again against everything else as it now stands:
+        first on its pads' own layer with no via (when one layer has both pads), then on
+        every layer with vias priced as the via cleanup prices them; its taps are then laid
+        again as usual. Kept only if everything is joined again and the group's badness
+        drops; otherwise all of it is put back as it was. Returns [(net, a, b, before,
+        after)] for the routes it changed, (vias, length) each."""
+        cands = []
+        for rid, r in self.routes.items():
+            c = r.conn
+            if c.kind not in ("sig", "pwr") or c.b is None or r.paired or not hasattr(c.b, "layers"):
+                continue
+            bad, nVia, length = self.badness(rid)
+            if nVia > self.minVias(c) or length > 1.5 * math.dist(c.a.center, c.b.center) + 1.0:
+                cands.append((bad, rid))
+        changed = []
+        for bad, rid in sorted(cands, reverse=True)[:top]:
+            r = self.routes.get(rid)
+            if r is None:
+                continue
+            group = self.subtree([rid])
+            if len(group) > maxRoutes or any(self.routes[g].paired for g in group):
+                continue
+            c = r.conn
+            before = sum(self.badness(g)[0] for g in group)
+            was = self.badness(rid)[1:]
+            old = [self.routes[g] for g in group]
+            for o in old:
+                o.oldItems = [self.sp.items[i] for i in o.items]
+            for g in group:
+                self.rip(g)
+            new, ok = [], True
+            for k, o in enumerate(old):
+                tries = [(layersOf(o.conn), viaMmOf(o.conn))]
+                if k == 0:
+                    common = [l for l in o.conn.a.layers if l in o.conn.b.layers and l in layersOf(o.conn)]
+                    tries = ([([common[0]], None)] if common else []) + \
+                        [(layersOf(o.conn), viaMmOf(o.conn) * self.k.viaCleanupMult)]
+                st, nr = "fail", None
+                for layers, vmm in tries:
+                    with self.unplanned([o.conn]):
+                        st, nr = self.route(o.conn, layers, winPadsOf(o.conn), viaMm=vmm)
+                    if st == "ok":
+                        break
+                if st != "ok" or (nr is None and not self.connected(o.conn)):
+                    ok = False
+                    break
+                if nr is not None:
+                    new.append(nr.rid)
+            if ok and all(self.connected(o.conn) for o in old):
+                after = sum(self.badness(g)[0] for g in new)
+                if after < before - 0.3:
+                    nr = self.routes.get(c.rid)
+                    now = self.badness(c.rid)[1:] if nr is not None else (0, 0.0)
+                    changed.append((c.net, f"{c.a.ref}.{c.a.num}", f"{c.b.ref}.{c.b.num}", was, now))
+                    continue
+            for g in reversed(new):
+                self.rip(g)
+            for o in old:
+                self.restore(o)
+        return changed
 
     def nodesJoined(self, r):
         """Whether the nodes a (ripped) route joined are still in one component."""
