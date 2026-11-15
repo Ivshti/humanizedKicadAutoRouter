@@ -3743,6 +3743,9 @@ class Router:
                 skip.add((layer, X))
                 continue
             used = {legs[0][0], legs[1][0]} | {leg[2] for leg in legs if len(leg) == 4}
+            if self.tappedBetween(r, [r.items[i] for i in used], (P, Q)):
+                skip.add((layer, X))
+                continue
             done = False
             for f in (1.0, 0.75, 0.5, 0.35, 0.25):
                 d = dmax * f
@@ -3768,6 +3771,23 @@ class Router:
                 return True
             skip.add((layer, X))
         return None
+
+    def tappedBetween(self, r, iids, keep):
+        """Whether copper of r's net that is not r's own touches these tracks of r anywhere
+        but at the points in `keep` (a tap that ends on a leg a corner cut would move: on
+        the lte-tracker v3 board, seed 1, a +1V8 tap left dangling under a cut V)."""
+        mine = set(r.items)
+        nid = self.netId[r.conn.net]
+        for iid in iids:
+            it = self.sp.items[iid]
+            geom = it.geom.difference(unary_union([Point(p).buffer(it.width) for p in keep]))
+            if geom.is_empty:
+                continue
+            for o in self.sp.query(it.layers, it.geom.bounds):
+                if o.net == nid and o.iid not in mine and o.kind in ("track", "via") \
+                        and o.geom.intersects(geom):
+                    return True
+        return False
 
     def freeJoint(self, r, layer, p):
         """A bend of route r that is not on a pad or via and where no other copper of its
