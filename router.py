@@ -2011,7 +2011,7 @@ class Router:
         extra = max(0, nVia - self.minVias(c)) * self.k.viaMm * self.k.viaCleanupMult
         return extra + max(0.0, length - math.dist(c.a.center, c.b.center)), nVia, length
 
-    def recheck(self, layersOf, winPadsOf, viaMmOf, top=30, maxRoutes=6, log=None):
+    def recheck(self, layersOf, winPadsOf, viaMmOf, top=30, maxRoutes=6, only=None):
         """Quality re-check on the finished board, worst routes first: a route with vias
         beyond what its pads need, or far longer than the straight line, is ripped with the
         taps that hang off it and searched again against everything else as it now stands:
@@ -2019,9 +2019,12 @@ class Router:
         every layer with vias priced as the via cleanup prices them; its taps are then laid
         again as usual. Kept only if everything is joined again and the group's badness
         drops; otherwise all of it is put back as it was. Returns [(net, a, b, before,
-        after)] for the routes it changed, (vias, length) each."""
+        after)] for the routes it changed, (vias, length) each. `only`: the route ids to look
+        at (default every route)."""
         cands = []
         for rid, r in self.routes.items():
+            if only is not None and rid not in only:
+                continue
             c = r.conn
             if c.kind not in ("sig", "pwr") or c.b is None or r.paired or not hasattr(c.b, "layers"):
                 continue

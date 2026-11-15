@@ -1057,6 +1057,7 @@ def main():
     for _ in range(2):
         # a route of ours that walled a GND pad's pour off from every via goes round it
         freed = guardPours(board, router, conns, log) if "GND" in router.planeNets else 0
+        mark = router.nextRid
         # GND pads whose piece of pour ended up cut off: fan them out to the plane after
         # all, pushing other routes aside, and write the board again
         found = strandedGnd(drc, conns)
@@ -1089,6 +1090,16 @@ def main():
             log(f"stranded GND pads: {sum(1 for c in stranded if router.connected(c))}/{len(stranded)} "
                 f"fanned out to the plane")
             audit(router, log, "stranded GND repair")
+        if router.k.recheck and stranded:
+            # the routes pushed aside for those fanouts were laid again with nothing to tidy
+            # them after (lte-tracker v3: FB18, 0 -> 2 vias). Not the routes the pour guard
+            # laid round a pad: the re-check knows nothing of pours and could lay them back
+            changed = router.recheck(layersFor, winPadsFor, lambda c: viaMmFor(c, router.k),
+                                     only={rid for rid in router.routes if rid >= mark})
+            if changed:
+                log("quality re-check after the GND repair: "
+                    + "; ".join(f"{n} {a}->{b} {v0} vias {l0:.1f} mm -> {v1} vias {l1:.1f} mm"
+                                for n, a, b, (v0, l0), (v1, l1) in changed))
         fixed = sum(1 for c in stranded + repaired if router.connected(c)) + solid + freed
         if not fixed:
             break
