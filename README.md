@@ -227,7 +227,9 @@ check the following.
    track goes under their bodies on their side. Their own pins can still
    escape outward, and a module with pins of its own under its body (an LGA
    module's inner rows, a ball grid, a connector's contacts) lets its own nets
-   run under it, in the lanes between its pads. Vias may go under them wherever their pads leave room, as
+   run under it, in the lanes between its pads, at 2.5 times the price per mm
+   (`ownBodyMult`), so they take a lane that saves real length or vias rather
+   than weave through the pad field. Vias may go under them wherever their pads leave room, as
    designers place them; draw a keep-out zone where you want none.
 10. **Fiducials (`FID…`) and mounting holes (`H…`)** are left alone.
 11. **Differential pairs** are found by name: `X_DP`/`X_DN`, `X_P`/`X_N`,

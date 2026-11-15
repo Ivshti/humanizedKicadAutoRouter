@@ -88,6 +88,9 @@ class Knobs:
                                  # straight between its pads, at exact clearance: a person's
                                  # "jump" (the Ambire signer's owner, 2026-10-23)
     jumpMult: float = 1.3        # cost of a cell in such a jump channel
+    ownBodyMult: float = 2.5     # a module's own net pays this much more per mm under the
+                                 # module's body (pinnedBodies): its lanes when they save real
+                                 # length or vias, not a weave through the pad field
     nudge: bool = False          # the designer's copper may be nudged aside, the way a person
                                  # makes room: a blocking piece is lifted, the blocked route laid,
                                  # and the piece laid again along its old path (Router.nudge)
@@ -694,7 +697,10 @@ class Router:
             if front.any():   # a keep-out: the track's edge, not its centre, stays out
                 ok &= edt(front) * g >= rule.width / 2 + m
             if not plane:
-                ok &= ~(self.bodyKeepFor(conn, l, win) & ~escape)
+                keep = self.bodyKeepFor(conn, l, win)
+                ok &= ~(keep & ~escape)
+                # under its own module's body (bodyKeepFor lets it in): at a price
+                ownBody = self.bodyKeep[l, i0:i1, j0:j1] & ~keep & ~escape
                 if k.thermalHard:
                     ok &= ~(self.thermalCost[l, i0:i1, j0:j1] > 0) | (padDist < 0.3)
             mult = 1.0
@@ -717,6 +723,8 @@ class Router:
                 c[soft] *= (1.0 + k.negotiatePenalty)
             if jump is not None and jump.any():
                 c[jump] *= k.jumpMult
+            if not plane and ownBody.any():
+                c[ownBody] *= k.ownBodyMult
             old = self.nudgeAttract.get(conn.net)
             if old:
                 near = np.zeros((h, w), bool)
