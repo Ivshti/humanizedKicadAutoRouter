@@ -1380,6 +1380,64 @@ class Router:
                 return [], it
         return [], None
 
+    SPOKE_COS = math.cos(math.radians(89))   # two tracks leaving a pad closer than this
+
+    def offSpoke(self, conn, layer, pts, widths, rule, owner):
+        """A route end on a pad's centre (pts[-1]) whose last leg leaves the centre less than
+        90 degrees from a track of the net already there makes a sharp wedge of bare board
+        at the pad, as two connections drawn on to one pad from the same side do (the
+        lte-tracker v3 board's USB_VDD at Q4.2, +1V1 at C2.1). A person ends the second one
+        on the first: the piece before the last leg runs on, in a straight line, until it
+        meets that track square on. Failing that, a last leg that lies wholly inside the
+        pad is dropped (the end then stays on the pad's copper, short of its centre).
+        Returns (pts, widths, owner), owner what the end now lands on."""
+        if owner is None or owner.kind != "pad" or len(pts) < 3 or widths is None:
+            return pts, widths, owner
+        c = owner.pad.center
+        if math.dist(pts[-1], c) > 1e-4:
+            return pts, widths, owner
+        nid = self.netId[conn.net]
+
+        def unitv(p, q):
+            L = math.dist(p, q)
+            return ((q[0] - p[0]) / L, (q[1] - p[1]) / L) if L > 1e-9 else None
+        out = unitv(c, pts[-2])
+        if out is None:
+            return pts, widths, owner
+        sharp = []
+        for it in self.sp.query([layer], (c[0] - 1e-3, c[1] - 1e-3, c[0] + 1e-3, c[1] + 1e-3)):
+            if it.kind != "track" or it.net != nid or layer not in it.layers:
+                continue
+            a, b = it.pts
+            far = b if math.dist(a, c) < 1e-4 else (a if math.dist(b, c) < 1e-4 else None)
+            u = unitv(c, far) if far is not None else None
+            if u is not None and out[0] * u[0] + out[1] * u[1] > self.SPOKE_COS:
+                sharp.append((it, far, u))
+        if not sharp:
+            return pts, widths, owner
+        P, prev = pts[-2], pts[-3]
+        h = unitv(prev, P)
+        inside = owner.geom.buffer(-1e-3)
+        for it, far, u in sharp:
+            if h is None or abs(h[0] * u[0] + h[1] * u[1]) > 1e-6:
+                continue   # the piece would meet the track at a slant, not square on
+            X = self.lineCross(prev, P, c, far)
+            if X is None or (X[0] - P[0]) * h[0] + (X[1] - P[1]) * h[1] <= 1e-6:
+                continue   # behind the bend
+            t = (X[0] - c[0]) * u[0] + (X[1] - c[1]) * u[1]
+            if t <= 1e-4 or t > math.dist(c, far) + 1e-6:
+                continue   # not on that track
+            X = (round(X[0], 6), round(X[1], 6))
+            inPad = inside.contains(Point(X))
+            if conn.amps > 0 and not inPad:
+                continue   # current lands on its own pad, never on a tap (search's okLand)
+            if not self.segOk(conn, layer, prev, X, widths[-2], rule):
+                continue
+            return pts[:-2] + [X], widths[:-1], (owner if inPad else it)
+        if inside.contains(Point(P)):
+            return pts[:-1], widths[:-1], owner
+        return pts, widths, owner
+
     # ---- commit ------------------------------------------------------------------------
     def buildItems(self, conn, res, rid):
         rule = res["rule"]
@@ -1409,6 +1467,15 @@ class Router:
                 wide = wide + [self.entryWide] * len(e)
             raw = list(pts)
             pts, widths = self.pullTight(conn, layer, pts, wide, rule, onTrack=onTrack)
+            # a pad end whose last leg meets a track of the net already leaving the pad's
+            # centre at under 90 degrees: on to that track instead, or stop in the pad
+            if ri == len(runs) - 1 and not res["terminalVia"]:
+                pts, widths, res["dstOwner"] = self.offSpoke(conn, layer, pts, widths, rule,
+                                                             res.get("dstOwner"))
+            if ri == 0:
+                rp, rw, res["srcOwner"] = self.offSpoke(conn, layer, pts[::-1], widths[::-1], rule,
+                                                        res.get("srcOwner"))
+                pts, widths = rp[::-1], rw[::-1]
             if os.environ.get("HR_TRACE_NET") == conn.net:
                 self.log(f"trace {conn.net} {conn.a.ref}.{conn.a.num}->{conn.b.ref + '.' + conn.b.num if conn.b else 'plane'} "
                          f"layer {layer} run {ri}: raw {raw} -> {pts} widths {widths}")
