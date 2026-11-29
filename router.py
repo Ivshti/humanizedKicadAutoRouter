@@ -2393,13 +2393,18 @@ class Router:
 
         def runDir(ri, atStart):
             """Direction of the centreline at a run's start or end; a lone-point run takes
-            its neighbour's."""
+            the nearest run's before it (at its end), else after it (at its start). Two
+            lone-point runs side by side had sent this back and forth for ever."""
             pts = tight[ri][1]
             if len(pts) >= 2:
                 return self.unit(pts[0], pts[1]) if atStart else self.unit(pts[-2], pts[-1])
-            if ri > 0:
-                return runDir(ri - 1, False)
-            return runDir(ri + 1, True) if ri + 1 < len(tight) else (1.0, 0.0)
+            for rj in range(ri - 1, -1, -1):
+                if len(tight[rj][1]) >= 2:
+                    return self.unit(tight[rj][1][-2], tight[rj][1][-1])
+            for rj in range(ri + 1, len(tight)):
+                if len(tight[rj][1]) >= 2:
+                    return self.unit(tight[rj][1][0], tight[rj][1][1])
+            return (1.0, 0.0)
 
         def leftOf(padA, padB, u):
             """+1 when padA lies to the left of padB looking along u, -1 to the right, 0
