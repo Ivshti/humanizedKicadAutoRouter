@@ -22,7 +22,7 @@ import numpy as np
 import pcbnew
 from shapely.geometry import Point
 
-from boardModel import (B, F, IN1, IN2, boardPlanes, existingCopper, fillZones, innerPlaneFills,
+from boardModel import (B, F, IN1, IN2, boardPlanes, existingCopper, fillZones, innerLayers, innerPlaneFills,
                         loadModel, polySetToShapely, readCourtyardClearances, readSkewRules, ripCopper)
 from emit import addPlanes, runDrc, writeItem, writeRoutes
 from corridors import Corridors, splitBundles
@@ -58,17 +58,33 @@ def viaMmFor(c, k):
     return k.viaMm
 
 
+BEST_EVERY_S = 3.0   # how often negotiation counts what is open, to keep its best state
+
+
 def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None):
     """Push and shove at route granularity: a connection that cannot get through may cross
     other routes at a price; those are ripped and go back on the queue. Bounded by the
-    deadline and by maxRounds attempts per connection."""
+    deadline and by maxRounds attempts per connection. Ripping can leave more open than it
+    joins, so the state with the fewest open connections is kept and put back at the end:
+    negotiation never ends worse than it started."""
     k = router.k
     rounds = 0
     attempts = Counter()
+    # everything planned except the GND pads left to the pour, plus whatever was queued
+    scored = [c for c in router.allConns if not (c.kind == "gnd" and c.net == "GND")]
+    queued = {id(c): c for c in queue if c.kind == "gnd" and c.net == "GND"}
+    scored += list(queued.values())
+    bestOpen, best = router.openCount(scored), router.snapshot()
+    lastCount = time.perf_counter()
     while queue:
         if deadline and time.perf_counter() > deadline:
             log("negotiation: deadline reached")
             break
+        if time.perf_counter() - lastCount > BEST_EVERY_S:
+            lastCount = time.perf_counter()
+            n = router.openCount(scored)
+            if n < bestOpen:
+                bestOpen, best = n, router.snapshot()
         rounds += 1
         c = queue.pop(0)
         if c.routed and router.connected(c):
@@ -104,6 +120,11 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None):
             queue += [r for r in ripped if r is not c and r.kind != "stitch"]
         elif st != "ok":
             queue.append(c)
+    n = router.openCount(scored)
+    if n > bestOpen:
+        removed, restored = router.restoreSnapshot(best)
+        log(f"negotiation: ended with {n} open, the best state had {bestOpen}: put back "
+            f"({removed} routes removed, {restored} laid again)")
     return rounds
 
 
@@ -369,7 +390,7 @@ def realPlaneFills(board, router):
     for z in board.Zones():
         if z.GetIsRuleArea() or z.GetNetname() not in router.planeCells:
             continue
-        for kl in (pcbnew.In1_Cu, pcbnew.In2_Cu):
+        for kl in innerLayers(board):
             if z.IsOnLayer(kl):
                 g = polySetToShapely(z.GetFilledPolysList(kl))
                 if g is not None:
@@ -690,11 +711,19 @@ def main():
     boardZones = boardPlanes(board)
     ripCopper(board, keep=boardZones)
     model = loadModel(board, os.path.join(srcDir, name + ".kicad_pro"))
-    model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else {"GND": None}
-    log(f"model: {len(model.pads)} pads, {len(model.nets)} nets, {len(model.keepouts)} keepouts")
-    log("planes: " + ", ".join(f"{n} ({'whole board' if f is None else f'{f.area:.0f} mm2'})"
-                               for n, f in model.planes.items())
-        + ("" if boardZones else " (none on the board: ground on both inner layers)"))
+    # a board without inner zones gets solid ground on its inner layers; a two-layer board
+    # has none, so its ground is wired like any other net
+    innerGnd = not boardZones and model.copperLayers >= 4
+    model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else \
+        ({"GND": None} if innerGnd else {})
+    log(f"model: {len(model.pads)} pads, {len(model.nets)} nets, {len(model.keepouts)} keepouts, "
+        f"{model.copperLayers} copper layers, {len(model.copper)} pieces of copper text or graphics")
+    if model.outlineGuessed:
+        log("WARNING: the board has no closed outline on Edge.Cuts; routing inside a box 2 mm "
+            "around the parts")
+    log("planes: " + (", ".join(f"{n} ({'whole board' if f is None else f'{f.area:.0f} mm2'})"
+                                for n, f in model.planes.items()) or "none")
+        + (" (none on the board: ground on both inner layers)" if innerGnd else ""))
     knobs = Knobs()
     for kv in args.knob:
         key, value = kv.split("=", 1)
@@ -835,7 +864,7 @@ def main():
     if "GND" in router.planeNets and router.k.stitch:
         log(f"return vias: {router.returnVias()} GND vias beside signal vias")
     finish = lambda: finishBoard(board, router, model, keepZones, conns, keepTracks - router.droppedUuids,
-                                 not boardZones, log)
+                                 innerGnd, log)
     nT, nV, nIsl, islandPads = finish()
     board.Save(outBoard)
     log(f"wrote {outBoard}: {nT} tracks, {nV} vias")

@@ -78,6 +78,10 @@ class Model:
     minHoleToHole: float
     edgeClearance: float
     planes: dict = field(default_factory=dict)  # plane net -> inner copper (shapely), None = whole board
+    copperLayers: int = 4        # the board's copper layer count (signals use the outer two)
+    copper: list = field(default_factory=list)  # [(shape, layers, net)] copper that is not a pad or
+                                 # a track: text, logos and shapes drawn on a copper layer
+    outlineGuessed: bool = False  # no closed board outline: a box around the parts stands in
 
 
 def polySetToShapely(sps, scale=NM):
@@ -115,6 +119,14 @@ def loadModel(board, proPath):
     outlineSet = pcbnew.SHAPE_POLY_SET()
     board.GetBoardPolygonOutlines(outlineSet, False)
     outline = polySetToShapely(outlineSet)
+    outlineGuessed = False
+    if outline is None or outline.is_empty or outline.area < 1.0:
+        # no closed Edge.Cuts outline: the parts' extent plus a margin stands in for it
+        bb = board.ComputeBoundingBox(False)   # False: every item, not the (missing) edges
+        x0, y0 = bb.GetX() / NM - 2.0, bb.GetY() / NM - 2.0
+        x1, y1 = bb.GetRight() / NM + 2.0, bb.GetBottom() / NM + 2.0
+        outline = Polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        outlineGuessed = True
 
     netClass = {}
     for name in board.GetNetsByName().keys():
@@ -178,9 +190,39 @@ def loadModel(board, proPath):
             keepouts.append(zoneToKeepout(z))
     keepouts = [k for k in keepouts if k is not None]
 
-    return Model(outline, classes, netClass, nets, pads, footprints, keepouts, holes,
-                 rules["min_hole_clearance"], rules["min_hole_to_hole"],
-                 rules["min_copper_edge_clearance"])
+    model = Model(outline, classes, netClass, nets, pads, footprints, keepouts, holes,
+                  rules["min_hole_clearance"], rules["min_hole_to_hole"],
+                  rules["min_copper_edge_clearance"])
+    model.copperLayers = board.GetCopperLayerCount()
+    model.copper = copperDrawings(board)
+    model.outlineGuessed = outlineGuessed
+    return model
+
+
+def copperDrawings(board):
+    """Copper that is neither a pad, a track nor a zone, on the outer layers: text, logos
+    and shapes drawn on F.Cu/B.Cu, on the board or inside footprints. [(shape, layers, net)]
+    (net "" for copper of no net, which every route must clear)."""
+    items = list(board.GetDrawings())
+    for fp in board.GetFootprints():
+        items += list(fp.GraphicalItems()) + [fp.Reference(), fp.Value()]
+    out = []
+    for d in items:
+        if not d.IsOnCopperLayer():
+            continue
+        if hasattr(d, "IsVisible") and not d.IsVisible():   # hidden text puts no copper down
+            continue
+        for l, kl in ((F, pcbnew.F_Cu), (B, pcbnew.B_Cu)):
+            if not d.IsOnLayer(kl):
+                continue
+            sps = pcbnew.SHAPE_POLY_SET()
+            d.TransformShapeToPolygon(sps, kl, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+            shape = polySetToShapely(sps)
+            if shape is None or shape.is_empty:
+                continue
+            net = d.GetNetname() if hasattr(d, "GetNetname") else ""
+            out.append((shape, (l,), str(net or "")))
+    return out
 
 
 def zoneToKeepout(z):
@@ -194,7 +236,9 @@ def zoneToKeepout(z):
                    z.GetDoNotAllowZoneFills())
 
 
-INNER_KICAD = (pcbnew.In1_Cu, pcbnew.In2_Cu)
+def innerLayers(board):
+    """The board's inner copper layers (KiCad layer ids), top to bottom."""
+    return [getattr(pcbnew, f"In{i}_Cu") for i in range(1, board.GetCopperLayerCount() - 1)]
 
 
 def ripCopper(board, keep=(), keepTracks=()):
@@ -242,7 +286,7 @@ def boardPlanes(board):
     planes). They are kept as the designer drew them; everything else is routed afresh."""
     zones = [board.GetArea(i) for i in range(board.GetAreaCount())]
     return [z for z in zones if not z.GetIsRuleArea() and not z.IsTeardropArea()
-            and z.GetNetname() and any(z.IsOnLayer(l) for l in INNER_KICAD)]
+            and z.GetNetname() and any(z.IsOnLayer(l) for l in innerLayers(board))]
 
 
 def fillZones(board):
@@ -268,7 +312,7 @@ def innerPlaneFills(board, zones, outline, keepIslands=False):
         z.SetIslandRemovalMode(m)
     fills = {}
     for z in zones:
-        for l in INNER_KICAD:
+        for l in innerLayers(board):
             if not z.IsOnLayer(l):
                 continue
             fill = polySetToShapely(z.GetFilledPolysList(l))

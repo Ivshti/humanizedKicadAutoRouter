@@ -100,6 +100,9 @@ class Knobs:
 # control lines named after a rail (VBUS_EN, PWR_FAIL, BAT_DET)
 RAIL_NAME = re.compile(r"(^|[_+])(\d+(\.\d+)?V\d*|V\d+(_\d+)?|VCC\w*|VDD\w*|AVDD|DVDD|VBAT|VBUS\w*|"
                        r"VIN|VSYS|VREG|BAT_?P)($|_)", re.I)
+# a ground that is no plane (a two-layer board's GND, a second ground such as AGND or
+# HVGND) is wired as a rail, not as a thin signal
+GROUND_NAME = re.compile(r"(^|[_/+-])(A|D|P|HV|SIG|CHASSIS)?(GND|VSS)[A-Z0-9]*($|[_-])", re.I)
 RAIL_CONTROL = re.compile(r"(^|_)(EN|DET|SENSE|SNS|FB|PG|GOOD|OK|FAIL|BUT|KEY|ARM|OFF|ON|INT|CTRL|"
                           r"CC\d?|ID|ADC|MON|SEL)($|_)", re.I)
 
@@ -193,7 +196,10 @@ class Router:
         self.sp.defaultClearance = dc
         self.netId = {n: i + 1 for i, n in enumerate(sorted(model.netClass))}
         self.netName = {i: n for n, i in self.netId.items()}
-        self.planeNets = (set(model.planes) or {"GND"}) & set(self.netId)   # nets the board has
+        # nets the board has; a board of four or more layers with no planes drawn gets a
+        # ground plane on its inner layers, a two-layer board has no planes
+        self.planeNets = (set(model.planes) or ({"GND"} if model.copperLayers >= 4 else set())) \
+            & set(self.netId)
         self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}
         self.routes = {}
@@ -244,7 +250,7 @@ class Router:
         if cls in self.k.powerWidth:
             return cls
         if cls == "Default" and not self.hasPowerClasses and net not in self.planeNets \
-                and railByName(net):
+                and (railByName(net) or (GROUND_NAME.search(net) and not RAIL_CONTROL.search(net))):
             return "Rail"
         return None
 
@@ -336,6 +342,13 @@ class Router:
                     sp.fixed[l, i0:i1, j0:j1][mask & (sp.fixed[l, i0:i1, j0:j1] == 0)] = HARD
         edge = Item(0, HARD, "edge", tuple(range(NLAYERS)), self.m.outline.boundary, 0.0)
         sp.add(edge)
+        for shape, layers, net in self.m.copper:
+            # copper text, logos and shapes: fixed copper every route must clear (a track
+            # through a copper-layer label shorts to it)
+            nid = self.netId.get(net, HARD) if net else HARD
+            it = Item(0, nid, "copper", tuple(layers), shape, self.sp.defaultClearance,
+                      tag="drawing")
+            sp.add(it)   # not a node of its net's connectivity: routes do not land on it
         for ko in self.m.keepouts:
             it = Item(0, HARD, "keepout", tuple(ko.layers), ko.poly, 0.0,
                       noTracks=ko.noTracks, noVias=ko.noVias)
@@ -1358,6 +1371,77 @@ class Router:
         for p in r.parents:
             self.children.get(p, set()).discard(rid)
         return ripped
+
+    # ---- best state --------------------------------------------------------------------
+    def snapshot(self):
+        """The routed state as it is now: every route with its items, and the copper that
+        was on the board. Cheap (references); restoreSnapshot puts it back exactly."""
+        return dict(
+            routes={rid: (r, [self.sp.items[i] for i in r.items], set(r.parents))
+                    for rid, r in self.routes.items()},
+            children={rid: set(c) for rid, c in self.children.items()},
+            existing=dict(self.existing),
+            existingItems={rid: list(its) for rid, its in self.existingItems.items()},
+            softPieces=set(self.softPieces),
+            droppedUuids=set(self.droppedUuids))
+
+    def restoreSnapshot(self, snap):
+        """Put the routed state of `snap` back: routes made since are removed, routes ripped
+        since are laid again with their exact items. Returns (removed, restored) counts."""
+        want = snap["routes"]
+        removed = restored = 0
+        for rid in list(self.routes):
+            r = self.routes[rid]
+            keep = rid in want and want[rid][0] is r and \
+                [self.sp.items.get(i) for i in r.items] == want[rid][1]
+            if keep:
+                continue
+            for iid in r.items:
+                it = self.sp.remove(iid)
+                self.netItems.get(it.net, set()).discard(iid)
+            del self.routes[rid]
+            removed += 1
+        # existing copper is only ever ripped (soft pieces), never added: lay back what went
+        for rid, its in snap["existingItems"].items():
+            if rid not in self.existingItems:
+                for it in its:
+                    it.stamped = []
+                    self.sp.add(it)
+                    self.netItems.setdefault(it.net, set()).add(it.iid)
+        self.existing = dict(snap["existing"])
+        self.existingItems = {rid: list(its) for rid, its in snap["existingItems"].items()}
+        self.softPieces = set(snap["softPieces"])
+        self.droppedUuids = set(snap["droppedUuids"])
+        for c in self.allConns:
+            c.routed, c.rid = False, 0
+        for rid, (r, its, parents) in want.items():
+            if rid not in self.routes:
+                ids = []
+                for it in its:
+                    it.stamped = []
+                    self.sp.add(it)
+                    self.netItems.setdefault(it.net, set()).add(it.iid)
+                    ids.append(it.iid)
+                r.items = ids
+                self.routes[rid] = r
+                restored += 1
+            r.parents = set(parents)
+            r.conn.routed, r.conn.rid = True, rid
+        self.children = {rid: set(c) for rid, c in snap["children"].items()}
+        return removed, restored
+
+    def openCount(self, conns):
+        """How many of conns are not joined, counted per net (one union-find per net)."""
+        byNet = {}
+        for c in conns:
+            byNet.setdefault(c.net, []).append(c)
+        n = 0
+        for net, cs in byNet.items():
+            find = self.components(net)
+            for c in cs:
+                tgt = ("plane", net) if c.b is None else ("pad", c.b.pid)
+                n += find(("pad", c.a.pid)) != find(tgt)
+        return n
 
     # ---- cleanup -----------------------------------------------------------------------
     def routeCost(self, rid):

@@ -164,7 +164,7 @@ class Space:
         i0, j0, i1, j1 = win
         # pads, holes and copper that was already on the board are fixed: negotiation
         # never rips them
-        fixed = item.kind in ("pad", "hole") or item.tag == "existing"
+        fixed = item.kind in ("pad", "hole", "copper") or item.tag == "existing"
         rasters = [self.occ, self.fixed] if fixed else [self.occ]
         for l in item.layers:
             for r in rasters:
