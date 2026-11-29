@@ -1494,7 +1494,8 @@ def main():
     drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
     for _ in range(2):
         # a route of ours that walled a GND pad's pour off from every via goes round it
-        freed = guardPours(board, router, conns, log, deadline) if "GND" in router.planeNets else 0
+        freed = guardPours(board, router, conns, log, deadline + 0.15 * args.minutes * 60) \
+            if "GND" in router.planeNets else 0
         mark = router.nextRid
         # GND pads whose piece of pour ended up cut off: fan them out to the plane after
         # all, pushing other routes aside, and write the board again
