@@ -2,7 +2,7 @@
 """Runs side by side: python3 bench/compare.py RUNDIR[:ROUTER] [RUNDIR[:ROUTER] ...] [--md]
 
 Each column is one router of one run (default hr). Cells: CLEAN or open, unconnected items,
-added DRC errors, wall time. A last column gives Freerouting's own published result on the
+added DRC errors, signal vias (nets with no zone), wall time. A last column gives Freerouting's own published result on the
 PCBench boards (when the run has it). --md prints a Markdown table.
 """
 import json
@@ -33,7 +33,9 @@ def cell(r):
     if "unconnected" not in r:
         return "FAIL" + (f" ({r['killed']})" if r.get("killed") else f" (exit {r['exit']})")
     added = sum(r.get("added", {}).values())
-    return f"{'CLEAN' if r['clean'] else 'open'} {r['unconnected']}u {added}e {r['wall_s']:.0f}s"
+    v = r.get("style", {}).get("signalVias")
+    return (f"{'CLEAN' if r['clean'] else 'open'} {r['unconnected']}u {added}e"
+            + (f" {v}v" if v is not None else "") + f" {r['wall_s']:.0f}s")
 
 
 def fr(b):

@@ -11,6 +11,8 @@ via and no third segment there. Its angle is the inside angle between the two le
   sharp      91..134 deg (sharper than a 45-degree bend)
   short      segments shorter than 0.05 mm
   offAngle   segments not at a multiple of 45 deg (+-1)
+  vias       every via; signalVias: those of nets with no zone (not a plane or pour net)
+  lengthMm   total track length
 """
 import json
 import math
@@ -20,6 +22,7 @@ from collections import defaultdict
 
 SEG = re.compile(r"\(segment\s+\(start ([-\d.]+) ([-\d.]+)\)\s+\(end ([-\d.]+) ([-\d.]+)\)\s+\(width ([-\d.]+)\)"
                  r"\s+\(layer \"?([^\s\")]+)\"?\)(?:\s+\(locked [^)]*\))?\s+\(net (\d+|\"[^\"]*\")\)")
+ZONE_NET = re.compile(r"\(zone\s+\(net (\d+|\"[^\"]*\")\)")
 VIA = re.compile(r"\(via(?:\s+\w+)*\s+\(at ([-\d.]+) ([-\d.]+)\)[\s\S]*?\(net (\d+|\"[^\"]*\")\)")
 
 
@@ -34,6 +37,9 @@ def style(path):
         x1, y1, x2, y2, w, layer, net = m.groups()
         segs.append((key(x1, y1), key(x2, y2), layer, net))
     vias = {(key(m.group(1), m.group(2)), m.group(3)) for m in VIA.finditer(text)}
+    poured = set(ZONE_NET.findall(text))
+    signalVias = sum(1 for _, net in vias if net not in poured and net not in ('0', '""'))
+    length = sum(math.dist(a, b) for a, b, _, _ in segs)
     ends = defaultdict(list)
     short = offAngle = 0
     for i, (a, b, layer, net) in enumerate(segs):
@@ -70,7 +76,8 @@ def style(path):
         elif inside < 135.0 - 1.0:
             sharp += 1
     return dict(segments=len(segs), corners=corners, acute=acute, under45=under45, hairpin=hairpin, right=right,
-                sharp=sharp, short=short, offAngle=offAngle)
+                sharp=sharp, short=short, offAngle=offAngle, vias=len(vias), signalVias=signalVias,
+                lengthMm=round(length, 1))
 
 
 if __name__ == "__main__":

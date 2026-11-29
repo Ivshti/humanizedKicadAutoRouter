@@ -23,7 +23,8 @@ a memory watchdog (`--mem-mb`, default 8192, the resident memory of its process 
 - **unconnected**: KiCad's unconnected items after routing (the input's count is kept too).
 - **style** (`bench/style.py`): corners where two tracks of a net meet on a layer, not at a
   via: acute (under 90 degrees), under 45, hairpins (out and back, under 5), right angles,
-  91-134 degrees; segments under 0.05 mm; segments off the 45-degree grid.
+  91-134 degrees; segments under 0.05 mm; segments off the 45-degree grid; vias, and signal
+  vias (of nets with no zone: what a hand-routed board is compared on); total track length.
 - wall time and peak memory.
 
 On PCBench boards the summary also shows Freerouting's own published result for the board
