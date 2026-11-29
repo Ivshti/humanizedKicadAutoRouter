@@ -67,6 +67,9 @@ class Knobs:
     pinLaneMm: float = 1.0       # the lane straight out of each signal pin of a fine-pitch row part
     pinLaneMult: float = 6.0     # ... costs other connections this much more (power rings round a
                                  # QFN walled its pins in: CoreOne's xCORE-200, the Nano v3's P4)
+    innerPlanes: int = -1        # a board with no inner zones of its own: how many of the default
+                                 # stack's plane layers to keep (-1 all: S/G/G/S on four layers;
+                                 # 1: S/G/S/S, In2 routed as a person does on a dense board)
     bgaFanout: bool = True       # before routing, every inner ball of a ball grid whose net leaves
                                  # it gets its via (a dogbone), as a person fans a BGA out first
     viaPadFloorMm: float = 0.0   # the design rules' via-to-pad physical clearance: every via,
@@ -284,7 +287,10 @@ class Router:
         # stack) stay planes, every other layer carries signals
         planeLayers = getattr(model, "planeLayers", None)
         if planeLayers is None:
-            planeLayers = {l: {self.gnd} for l in defaultPlaneLayers(self.NL)}
+            layers = defaultPlaneLayers(self.NL)
+            if self.k.innerPlanes >= 0:
+                layers = layers[:self.k.innerPlanes]   # the rest carry signals (and are poured)
+            planeLayers = {l: {self.gnd} for l in layers}
         self.planeLayers = planeLayers
         self.signalLayers = [l for l in PHYSICAL if l not in planeLayers]   # stack order
         # each signal layer's main direction (corridors.py axis numbering): the outer layers
