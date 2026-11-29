@@ -903,8 +903,10 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
             state["complete"] = allNets - apart
         return state["base"]
 
+    ground = {"padlessGnd": {"net": plane}, "padStub": {"net": plane}, "stale": {"plane": plane}}
+
     def find(cls, which):
-        return [e for e in FINDERS[cls](board, which) if inScope(e, scope, fixed)]
+        return [e for e in FINDERS[cls](board, which, **ground.get(cls, {})) if inScope(e, scope, fixed)]
     late = []
     for cls in classes:
         if cls not in UNCHANGED and deadline and time.perf_counter() > deadline:

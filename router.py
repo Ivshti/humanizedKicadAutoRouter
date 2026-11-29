@@ -152,6 +152,15 @@ RAIL_CONTROL = re.compile(r"(^|_)(EN|DET|SENSE|SNS|FB|PG|GOOD|OK|FAIL|BUT|KEY|AR
                           r"CC\d?|ID|ADC|MON|SEL)($|_)", re.I)
 
 
+def mainGround(nets):
+    """The board's main ground: GND when it has one, else the ground-named net with the
+    most pads (CoreOne's GNDD, TCKB's GNDPWR), else GND."""
+    if "GND" in nets:
+        return "GND"
+    named = [n for n in nets if GROUND_NAME.search(n) and not RAIL_CONTROL.search(n)]
+    return max(named, key=lambda n: (len(nets[n]), n), default="GND")
+
+
 def railByName(net):
     leaf = net.rsplit("/", 1)[-1]
     return bool(RAIL_NAME.search(leaf)) and not RAIL_CONTROL.search(leaf)
@@ -248,11 +257,12 @@ class Router:
         # nets the board has; a board of four or more layers with no planes drawn gets a
         # ground plane on its inner layers, a two-layer board has no planes
         # no pour without a board edge to fill to: a board with no outline wires its ground
+        self.gnd = mainGround(model.nets)   # the ground the planes, pours and stitching are of
         groundPlane = not model.outlineGuessed and (model.copperLayers >= 4 or self.k.twoLayerGround == "pour")
         # a two-layer board whose ground is wired and then poured over (hybrid)
         self.groundPoured = model.copperLayers < 4 and not model.outlineGuessed and \
-            self.k.twoLayerGround == "hybrid" and "GND" in self.netId
-        self.planeNets = (set(model.planes) or ({"GND"} if groundPlane else set())) & set(self.netId)
+            self.k.twoLayerGround == "hybrid" and self.gnd in self.netId
+        self.planeNets = (set(model.planes) or ({self.gnd} if groundPlane else set())) & set(self.netId)
         self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}
         self.routes = {}
@@ -274,7 +284,7 @@ class Router:
         # stack) stay planes, every other layer carries signals
         planeLayers = getattr(model, "planeLayers", None)
         if planeLayers is None:
-            planeLayers = {l: {"GND"} for l in defaultPlaneLayers(self.NL)}
+            planeLayers = {l: {self.gnd} for l in defaultPlaneLayers(self.NL)}
         self.planeLayers = planeLayers
         self.signalLayers = [l for l in PHYSICAL if l not in planeLayers]   # stack order
         # each signal layer's main direction (corridors.py axis numbering): the outer layers
@@ -314,7 +324,7 @@ class Router:
         self.ruleAreas = np.zeros((self.sp.H, self.sp.W), bool)   # cells within any rule area
         # nets the finished board pours on both outer layers (finishBoard): their pads
         # can be left to the pour
-        self.outerPourNets = {"GND"} & self.planeNets
+        self.outerPourNets = {self.gnd} & self.planeNets
         self.loadFixed()
 
     # ---- setup ------------------------------------------------------------------------
@@ -658,7 +668,7 @@ class Router:
                 self.pinnedBodies.add(fp.ref)
         self.jumpChannels = self.findJumpChannels() if k.jumps else []
         self.thermalCost = np.zeros((self.NL, sp.H, sp.W), np.float32)
-        for pad in self.m.nets.get("GND", []) if "GND" in self.planeNets else []:
+        for pad in self.m.nets.get(self.gnd, []) if self.gnd in self.planeNets else []:
             if not pad.smd:
                 continue
             minx, miny, maxx, maxy = pad.poly.bounds
@@ -4469,10 +4479,11 @@ class Router:
         r.items = items
 
     # ---- plane stitching ----------------------------------------------------------------
-    def stitchMask(self, net="GND", padGap=None):
+    def stitchMask(self, net=None, padGap=None):
         """Cells where a plane via may go, judged on the current board (padGap: bare board
         to every pad, stitchPadGapMm unless given)."""
         sp, k = self.sp, self.k
+        net = net or self.gnd
         rule = self.rules[net]
         nid = self.netId[net]
         win = (0, 0, sp.H, sp.W)
@@ -4560,9 +4571,10 @@ class Router:
             return True
         return False
 
-    def placePlaneVia(self, pts, net="GND"):
+    def placePlaneVia(self, pts, net=None):
         """Put a plane via at the first of pts that passes the exact check."""
         sp = self.sp
+        net = net or self.gnd
         rule = self.rules[net]
         nid = self.netId[net]
         for pt in pts:
@@ -4594,12 +4606,13 @@ class Router:
         ii, jj, d = ii[keep], jj[keep], d[keep]
         return [sp.toMm(ii[x] + a0, jj[x] + b0) for x in np.argsort(d)[:n]]
 
-    def returnVias(self, net="GND", reach=1.5, placeMm=2.0, ownOnly=True):
+    def returnVias(self, net=None, reach=1.5, placeMm=2.0, ownOnly=True):
         """A plane via next to every signal via that has none within reach (placed within
         placeMm, as near as the pad gap allows): the return current of a track that changes
         layers changes planes there too. ownOnly: only beside the vias this run laid (the
         designer's vias are theirs)."""
         sp = self.sp
+        net = net or self.gnd
         ok = self.stitchMask(net)
         nid = self.netId[net]
         gnd = [it.pts[0] for it in sp.items.values() if it.kind == "via" and it.net == nid]

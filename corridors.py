@@ -105,7 +105,7 @@ class Corridors:
             cap[li] = self.pool(free) * self.T / pitch
         self.axisUse = np.zeros((self.K, self.TH, self.TW, 4), np.float32)
         for it in sp.items.values():
-            if it.kind != "track" or it.layers[0] not in self.index or it.net == r.netId.get("GND"):
+            if it.kind != "track" or it.layers[0] not in self.index or it.net == r.netId.get(r.gnd):
                 continue
             (x1, y1), (x2, y2) = it.pts
             L = math.hypot(x2 - x1, y2 - y1)

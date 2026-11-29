@@ -38,13 +38,18 @@ from tidy import Judge, splitDanglingTees, tidy
 
 SIGNAL_LAYERS = [F, B]   # set from the router's stack in main()
 POWER_LAYERS = {}        # plane layer: the power nets the design rules let run on it (main())
+GROUND = ["GND"]   # the board's main ground (Router.gnd), set in main()
+
+
+def gnd():
+    return GROUND[0]
 
 
 def leftToPour(c):
     """Connections the ground pour may make instead of copper: GND pads left to the pour
     and the soft ground links of a two-layer board. Push and shove neither fights for
     them nor counts them open."""
-    return (c.kind == "gnd" and c.net == "GND") or c.soft
+    return (c.kind == "gnd" and c.net == gnd()) or c.soft
 
 
 def layersFor(c):
@@ -69,7 +74,7 @@ def viaMmFor(c, k):
     if c.kind == "gnd":
         # a supply-plane fanout would rather share a via of its net a short walk away
         # than set its own beside it; ground fanouts are cheap (the pour joins them anyway)
-        return 0.4 if c.net == "GND" else 1.5
+        return 0.4 if c.net == gnd() else 1.5
     if c.kind == "pwr" and any(c.net in nets for nets in POWER_LAYERS.values()):
         return k.viaMm   # power with an inner layer of its own: a trunk there, drops by via
     # a person keeps power paths on one layer; a tap that carries no current (a flow net's
@@ -95,7 +100,7 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None, sta
     attempts = Counter()
     # everything planned except the GND pads left to the pour, plus whatever was queued
     scored = [c for c in router.allConns if not leftToPour(c)]
-    queued = {id(c): c for c in queue if c.kind == "gnd" and c.net == "GND"}
+    queued = {id(c): c for c in queue if c.kind == "gnd" and c.net == gnd()}
     scored += list(queued.values())
     keepBest = router.txn is None
     bestOpen, best = router.openCount(scored), (router.snapshot() if keepBest else None)
@@ -260,16 +265,16 @@ def finishBoard(board, router, model, keepZones, conns, keepTracks=(), innerGnd=
     added, GND fanouts the pour needs."""
     ripCopper(board, keep=keepZones, keepTracks=keepTracks)
     nT, nV = writeRoutes(board, router)
-    if "GND" not in router.planeNets and not router.groundPoured:
+    if router.gnd not in router.planeNets and not router.groundPoured:
         fillZones(board)
         return nT, nV, 0, []
-    planes = [(l, "GND", True) for l, kl in ((F, pcbnew.F_Cu), (B, pcbnew.B_Cu))
-              if not any(z.GetNetname() == "GND" and z.IsOnLayer(kl) for z in keepZones)]
+    planes = [(l, router.gnd, True) for l, kl in ((F, pcbnew.F_Cu), (B, pcbnew.B_Cu))
+              if not any(z.GetNetname() == router.gnd and z.IsOnLayer(kl) for z in keepZones)]
     if innerGnd:   # the board has no inner planes: ground on the default stack's plane layers
-        planes += [(l, "GND", True) for l in sorted(router.planeLayers)]
+        planes += [(l, router.gnd, True) for l in sorted(router.planeLayers)]
     # fill with every island kept (the board's own ground zones too), so stitching sees the
     # pieces that would otherwise be removed
-    own = [z for z in keepZones if z.GetNetname() == "GND"]
+    own = [z for z in keepZones if z.GetNetname() == router.gnd]
     modes = [z.GetIslandRemovalMode() for z in own]
     for z in own:
         z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
@@ -315,10 +320,11 @@ def staleCopper(board, router):
     return out
 
 
-def pourTargets(board, router, net="GND"):
+def pourTargets(board, router, net=None):
     """{layer: board raster} of the outer pour pieces of `net` that hold a via or a
     through-hole pad of it (stitched to the plane), from the board's current fill, at
     least 0.8 mm from the net's vias."""
+    net = net or router.gnd
     sp = router.sp
     nid = router.netId[net]
     rv = router.rules[net].viaDia / 2
@@ -495,7 +501,7 @@ def strandedGnd(drc, conns):
     out = []
     for u in drc["unconnected_items"]:
         for it in u["items"]:
-            m = re.search(r"[Pp]ad (\S+) \[GND\] of (\S+)", it["description"])
+            m = re.search(r"[Pp]ad (\S+) \[" + re.escape(gnd()) + r"\] of (\S+)", it["description"])
             c = m and byPad.get((m.group(2), m.group(1)))
             if c and not c.routed and c not in out:
                 out.append(c)
@@ -523,13 +529,14 @@ def fixStarvedThermals(board, drc):
     return n
 
 
-def floatingGround(board, keep=frozenset(), net="GND"):
+def floatingGround(board, keep=frozenset(), net=None):
     """Ground copper that reaches no pad of the net: a stitching via that joins a top and a
     bottom piece of pour and nothing else (no inner plane), or a via that lands on a piece
     of inner plane sealed off by thermal reliefs round a field of through-hole pads. A group
     of pour and plane pieces, vias and tracks that reaches no pad of the net floats, and
     KiCad lists it unconnected. Returns that copper (vias and tracks not in `keep`, the
     designer's)."""
+    net = net or gnd()
     NMM = 1e6
     parent = {}
 
@@ -726,9 +733,10 @@ def pinOrderCrossings(router, conns, near=1.6):
     return out
 
 
-def cutOffGndPads(board, router, net="GND"):
+def cutOffGndPads(board, router, net=None):
     """SMD pads of the plane net left on a piece of outer pour (or of a plane layer that
     carries power) with no via and no through-hole pad of the net: [(pad, layer, piece)]."""
+    net = net or router.gnd
     nid = router.netId[net]
     anchors = [Point(it.pts[0]) for it in router.sp.items.values() if it.net == nid and it.kind == "via"]
     anchors += [Point(p.center) for p in router.m.nets.get(net, []) if not p.smd]
@@ -808,15 +816,16 @@ def guardPours(board, router, conns, log, deadline=None):
 def gndMissed(drc):
     """GND pads KiCad's DRC reports apart from the rest of ground: ["REF.pad", ...]."""
     return sorted({m.group(2) + "." + m.group(1) for u in drc["unconnected_items"] for it in u["items"]
-                   for m in [re.search(r"[Pp]ad (\S+) \[GND\] of (\S+)", it["description"])] if m})
+                   for m in [re.search(r"[Pp]ad (\S+) \[" + re.escape(gnd()) + r"\] of (\S+)", it["description"])] if m})
 
 
-def stitchPours(board, router, conns, net="GND", openPour=True):
+def stitchPours(board, router, conns, net=None, openPour=True):
     """Stitch the outer pours of `net` (filled, islands kept) to the plane: every piece
     gets stitchPerIsland vias or through-hole pads of the net, so none is fed only through
     pad thermals, and (openPour) open pour gets a via every stitchPitchMm. Vias keep stitchPadGapMm
     of bare board to every pad and stay out of rule areas. Returns (vias added, pieces
     that could not get even one, fanout connections whose pad sits on such a piece)."""
+    net = net or router.gnd
     k, sp = router.k, router.sp
     nid = router.netId[net]
     rule = router.rules[net]
@@ -1319,6 +1328,9 @@ def main():
     knobs.seed = args.seed or knobs.seed
     router = Router(model, knobs, log)
     SIGNAL_LAYERS[:] = router.signalLayers
+    GROUND[0] = router.gnd
+    if router.gnd != "GND":
+        log(f"ground: {router.gnd} (the board has no net named GND)")
     log("stack: " + " / ".join(
         f"{LAYER_NAMES[l]} " + ("plane " + "+".join(sorted(router.planeLayers[l])) if l in router.planeLayers
                                 else "signal") for l in PHYSICAL))
@@ -1388,7 +1400,7 @@ def main():
             ripCopper(board, keep=keepZones, keepTracks=keepTracks)
         judge = Judge(os.path.join(args.out, "tidy"), name, os.path.join(srcDir, name + ".kicad_pro"),
                       os.path.join(srcDir, name + ".kicad_dru"))
-        tidy(board, judge, log)
+        tidy(board, judge, log, plane=router.gnd)
         board.Save(outBoard)
         drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
         viol = Counter(v["type"] for v in drc["violations"])
@@ -1414,7 +1426,7 @@ def main():
         log(f"placement: {len(crossings) - 10} more pin-order crossings")
     if router.groundPoured:
         for c in conns:
-            c.soft = c.net == "GND"
+            c.soft = c.net == router.gnd
     router.inputNets = {c.net for c in conns if c.input}
     if router.k.nudge:
         log(f"nudge: {router.markMovable()} pieces of the designer's copper may be nudged aside")
@@ -1483,7 +1495,7 @@ def main():
         log(f"vias by kind: {dict(viaBy)}")
         if powerCopper(router, model, log):
             audit(router, log, "power copper")
-    if "GND" in router.planeNets and router.k.stitch:
+    if router.gnd in router.planeNets and router.k.stitch:
         # a routing run stitches around its own vias; --stitch-only around everyone's
         log(f"return vias: {router.returnVias(ownOnly=not args.stitch_only)} GND vias beside signal vias")
     finish = lambda: finishBoard(board, router, model, keepZones, conns, keepTracks - router.droppedUuids,
@@ -1495,7 +1507,7 @@ def main():
     for _ in range(2):
         # a route of ours that walled a GND pad's pour off from every via goes round it
         freed = guardPours(board, router, conns, log, deadline + 0.15 * args.minutes * 60) \
-            if "GND" in router.planeNets else 0
+            if router.gnd in router.planeNets else 0
         mark = router.nextRid
         # GND pads whose piece of pour ended up cut off: fan them out to the plane after
         # all, pushing other routes aside, and write the board again
@@ -1558,7 +1570,7 @@ def main():
         board.Save(outBoard)
         log(f"thermals: {solid} GND pads switched to solid pour connection")
         drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
-    if "GND" in router.planeNets or router.groundPoured:
+    if router.gnd in router.planeNets or router.groundPoured:
         # pour pieces that stitching joined only to each other, and vias on pieces of plane
         # sealed off by thermal reliefs, float
         floating = floatingGround(board, keep=keepTracks)
@@ -1589,7 +1601,8 @@ def main():
         # under --nets only those nets' copper is cleaned, and under --keep-copper only
         # what this router drew (the designer's copper is theirs)
         scope = {n for n in model.nets if any(fnmatch.fnmatchcase(n, p) for p in pats)} if args.nets else None
-        tidy(board, judge, log, report=args.tidy == "report", nets=scope, fixed=designer, deadline=deadline)
+        tidy(board, judge, log, report=args.tidy == "report", nets=scope, fixed=designer, deadline=deadline,
+             plane=router.gnd)
         if args.tidy != "report":
             board.Save(outBoard)
             drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))

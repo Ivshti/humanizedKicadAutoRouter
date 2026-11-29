@@ -126,6 +126,12 @@ if __name__ == "__main__":
     rule = r.ruleForConn(c)
     check(abs(rule.width - 0.5) < 1e-9 and abs(rule.narrow - 0.3) < 1e-9,
           f"power: necks to its 0.30 mm pin, not to signal width ({rule.width}/{rule.narrow})")
+    # the main ground: GND when there is one, else the ground-named net with the most pads
+    from router import mainGround
+    check(mainGround({"GND": [1], "GNDD": [1, 2, 3]}) == "GND", "ground: GND when the board has it")
+    check(mainGround({"GNDD": [1] * 5, "GNDPWR": [1] * 2, "GND_EN": [1] * 9, "VCC": [1] * 9}) == "GNDD",
+          "ground: else the ground-named net with the most pads (not a control line)")
+    check(mainGround({"VCC": [1]}) == "GND", "ground: GND when nothing is named ground")
     r, conns, widened, widths, lines = routedPower(fatten=True)
     check(widened > 0 and max(widths) > 0.5, f"power: fatten on widens ({widths})")
     check(max(widths) <= 2.0 + 1e-6, f"power: never past the 2 mm pads ({max(widths)})")
