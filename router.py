@@ -371,6 +371,12 @@ class Router:
                 sig = self.m.classes["Default"]
                 return NetRule(classWidth, base.narrow, base.clearance, sig.viaDia,
                                sig.viaDrill, base.cls)
+            pads = [p for p in (conn.a, conn.b) if p is not None]
+            if base.narrow < base.width and pads:
+                # a power track necks to land on a pad narrower than itself, but not below
+                # that pad's own width (a 0.30 mm pin is left on 0.30, not on signal width)
+                narrow = min(base.width, max(base.narrow, min(padMinDim(p) for p in pads)))
+                return NetRule(base.width, narrow, base.clearance, base.viaDia, base.viaDrill, base.cls)
             return base
         need = ipcWidth(conn.amps, self.k)
         width = max(base.width, need, self.flowFloor.get(conn.net, 0.0))

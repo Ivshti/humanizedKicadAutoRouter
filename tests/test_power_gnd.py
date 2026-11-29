@@ -112,9 +112,20 @@ def check(cond, what):
 
 if __name__ == "__main__":
     r, conns, widened, widths, lines = routedPower(fatten=False)
-    check(all(r.connected(c) for c in conns), "power: P is routed")
+    # (plan's list comes back emptied by negotiate: the routes are what was laid)
+    check(r.routes and all(r.connected(rt.conn) for rt in r.routes.values()), "power: P is routed")
     check(widened == 0 and widths == [0.5], f"power: fatten off keeps the class width ({widths})")
     check(any("fatten off" in s for s in lines), "power: the log says the widths were kept")
+    # a power track necks to land on a narrow pad, but not below the pad's own width
+    import copy
+    from shapely.geometry import box
+    c = copy.copy(next(rt.conn for rt in r.routes.values() if rt.conn.net == "P"))
+    c.amps = 0
+    c.a, c.b = copy.copy(c.a), copy.copy(c.b)
+    c.a.poly, c.b.poly = box(0, 0, 0.3, 2.0), box(0, 0, 0.4, 2.0)
+    rule = r.ruleForConn(c)
+    check(abs(rule.width - 0.5) < 1e-9 and abs(rule.narrow - 0.3) < 1e-9,
+          f"power: necks to its 0.30 mm pin, not to signal width ({rule.width}/{rule.narrow})")
     r, conns, widened, widths, lines = routedPower(fatten=True)
     check(widened > 0 and max(widths) > 0.5, f"power: fatten on widens ({widths})")
     check(max(widths) <= 2.0 + 1e-6, f"power: never past the 2 mm pads ({max(widths)})")
