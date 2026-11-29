@@ -1613,7 +1613,8 @@ class Router:
         near = np.isin(sp.occ[:, I0:I1, J0:J1], ids).any(axis=0)
         if not near.any():
             return None
-        return (edt(~near) * sp.g)[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
+        # edt gives each cell's distance to the nearest True cell: the input copper itself
+        return (edt(near) * sp.g)[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
 
     def besideInput(self, nid, p, viaDia):
         """Whether a via of net nid at p would sit within INPUT_VIA_GAP_MM of an input trunk."""
