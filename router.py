@@ -64,6 +64,9 @@ class Knobs:
                                  # net's too (a via crowding a pad, or in it, reads as a defect:
                                  # the Ambire signer's owner, 2026-10-25); GND fanouts use
                                  # fanoutViaGapMm
+    pinLaneMm: float = 1.0       # the lane straight out of each signal pin of a fine-pitch row part
+    pinLaneMult: float = 6.0     # ... costs other connections this much more (power rings round a
+                                 # QFN walled its pins in: CoreOne's xCORE-200, the Nano v3's P4)
     bgaFanout: bool = True       # before routing, every inner ball of a ball grid whose net leaves
                                  # it gets its via (a dogbone), as a person fans a BGA out first
     viaPadFloorMm: float = 0.0   # the design rules' via-to-pad physical clearance: every via,
@@ -374,9 +377,10 @@ class Router:
                 return NetRule(classWidth, base.narrow, base.clearance, sig.viaDia,
                                sig.viaDrill, base.cls)
             pads = [p for p in (conn.a, conn.b) if p is not None]
-            if base.narrow < base.width and pads:
+            if base.narrow < base.width and pads and not conn.thin:
                 # a power track necks to land on a pad narrower than itself, but not below
                 # that pad's own width (a 0.30 mm pin is left on 0.30, not on signal width)
+                # where that fits; route() tries signal width (conn.thin) when it does not
                 narrow = min(base.width, max(base.narrow, min(padMinDim(p) for p in pads)))
                 return NetRule(base.width, narrow, base.clearance, base.viaDia, base.viaDrill, base.cls)
             return base
@@ -471,6 +475,7 @@ class Router:
                 i0, j0, i1, j1 = win
                 self.ruleAreas[i0:i1, j0:j1] |= mask
         self.loadStrategyRasters()
+        self.loadPinLanes()
 
     def findJumpChannels(self):
         """Gaps a signal may cross under a two-pad SMD part (resistor, capacitor): the
@@ -533,6 +538,77 @@ class Router:
                 continue
             mask[c0 - i0:c1 - i0, d0 - j0:d1 - j0] |= cells[c0 - cwin[0]:c1 - cwin[0], d0 - cwin[1]:d1 - cwin[1]]
         return mask
+
+    def rowPinAxis(self, pad, fp):
+        """(outward unit vector along the pad's long axis, half its length, its width) for a
+        pin of a row part; None for a square pad."""
+        c = list(pad.poly.minimum_rotated_rectangle.exterior.coords)[:3]
+        sides = [(c[1][0] - c[0][0], c[1][1] - c[0][1]), (c[2][0] - c[1][0], c[2][1] - c[1][1])]
+        (lx, ly), (sx, sy) = sorted(sides, key=lambda v: -math.hypot(*v))
+        length, width = math.hypot(lx, ly), math.hypot(sx, sy)
+        if length < 1.2 * width:
+            return None
+        u = (lx / length, ly / length)
+        if u[0] * (pad.center[0] - fp.pos[0]) + u[1] * (pad.center[1] - fp.pos[1]) < 0:
+            u = (-u[0], -u[1])
+        return u, length / 2, width
+
+    def finePitchRows(self, pitchMax=0.65):
+        """[(ref, pitch)] of the row parts (QFN, QFP, SON, connectors) with 16 or more SMD
+        pads at pitchMax or finer."""
+        out = []
+        for ref, fp in sorted(self.m.footprints.items()):
+            pads = [p for p in fp.pads if p.smd]
+            if len(pads) < 16 or self.gridArray(ref) is not None:
+                continue
+            pitch = min((d for i, a in enumerate(pads) for b in pads[i + 1:]
+                         for d in (math.dist(a.center, b.center),) if d > 1e-3), default=0.0)
+            if 0 < pitch <= pitchMax:
+                out.append((ref, pitch))
+        return out
+
+    def loadPinLanes(self):
+        """The lane straight out of each connected signal pin of a fine-pitch row part,
+        pinLaneMm long and a pin wide: other connections pay pinLaneMult there, so a power
+        ring or a passing bus does not wall the pins in before their own routes come."""
+        sp, k = self.sp, self.k
+        self.laneMap = np.zeros((self.NL, sp.H, sp.W), bool)
+        self.lanesOf = {}   # id(pad) -> (layer, win, mask)
+        if k.pinLaneMult <= 1 or k.pinLaneMm <= 0:
+            return
+        for ref, _ in self.finePitchRows():
+            fp = self.m.footprints[ref]
+            for p in fp.pads:
+                if not p.smd or not p.net or p.net in self.planeNets or len(self.m.nets.get(p.net, ())) < 2:
+                    continue
+                ax = self.rowPinAxis(p, fp)
+                if ax is None:
+                    continue
+                u, half, width = ax
+                e0 = (p.center[0] + u[0] * half, p.center[1] + u[1] * half)
+                e1 = (e0[0] + u[0] * k.pinLaneMm, e0[1] + u[1] * k.pinLaneMm)
+                win, mask = sp.rasterMask(LineString([e0, e1]).buffer(width / 2, cap_style=2))
+                if not mask.size:
+                    continue
+                layer = p.layers[0]
+                i0, j0, i1, j1 = win
+                self.laneMap[layer, i0:i1, j0:j1] |= mask
+                self.lanesOf[id(p)] = (layer, win, mask)
+
+    def laneCells(self, conn, l, win):
+        """Cells of win on layer l in other pins' lanes (loadPinLanes), or None."""
+        i0, j0, i1, j1 = win
+        lanes = self.laneMap[l, i0:i1, j0:j1]
+        if not lanes.any():
+            return None
+        lanes = lanes.copy()
+        for p in (conn.a, conn.b):
+            own = self.lanesOf.get(id(p))
+            if own is not None and own[0] == l:
+                own_ = np.zeros_like(lanes)
+                self.blit(own_, win, own[1], own[2])
+                lanes &= ~own_
+        return lanes
 
     def loadStrategyRasters(self):
         """Human conventions as rasters: no foreign track under module/antenna bodies on
@@ -781,6 +857,10 @@ class Router:
             if ownBody is not None and ownBody.any():
                 cl = cost[li]
                 cl[ownBody & (cl > 0)] *= k.ownBodyMult
+            lanes = None if plane else self.laneCells(conn, l, win)
+            if lanes is not None:
+                cl = cost[li]
+                cl[lanes & (cl > 0)] *= k.pinLaneMult
             self.nudgeHugCells(conn, l, win, cost[li])
         # own pad interiors: always enterable by a track that stays inside the pad
         for it in endPads:
@@ -903,6 +983,9 @@ class Router:
         c[jump] *= k.jumpMult
         if ownBody is not None and ownBody.any():
             c[ownBody] *= k.ownBodyMult
+        lanes = None if plane else self.laneCells(conn, l, win)
+        if lanes is not None:
+            c[lanes] *= k.pinLaneMult
         c[~ok] = -1
         return c, wide
 
@@ -1416,7 +1499,7 @@ class Router:
     def conventionsOk(self, conn, layer, pts):
         """Whether a polyline keeps out from under a module or antenna body, as the search
         raster holds a route to and the exact check does not know (but its own pinned
-        module's, and within escapeMm of its own pads). A shortcut that passes the exact
+        module's, and within escapeMm of its own pads), and out of other pins' lanes. A shortcut that passes the exact
         check can otherwise cut straight under a module the search went round. (Thermal
         spoke corridors are left out on purpose: shortcuts have always crossed them, and
         holding every route to them made the copper visibly less tidy.)"""
@@ -1425,12 +1508,20 @@ class Router:
         sp, g = self.sp, self.k.grid
         own = {p.ref for p in (conn.a, conn.b) if p is not None} & self.pinnedBodies
         pads = [p for p in (conn.a, conn.b) if p is not None and hasattr(p, "poly")]
+        ownLanes = [self.lanesOf[id(p)] for p in (conn.a, conn.b) if id(p) in self.lanesOf]
         for a, b in zip(pts, pts[1:]):
             n = max(2, int(math.dist(a, b) / g) + 2)
             xs = np.linspace(a[0], b[0], n)
             ys = np.linspace(a[1], b[1], n)
             ii = np.clip(np.rint((ys - sp.y0) / g).astype(int), 0, sp.H - 1)
             jj = np.clip(np.rint((xs - sp.x0) / g).astype(int), 0, sp.W - 1)
+            lane = self.laneMap[layer, ii, jj]
+            for l2, (i0, j0, i1, j1), mask in ownLanes:   # its own pins' lanes are its way out
+                if l2 == layer and lane.any():
+                    inside = (ii >= i0) & (ii < i1) & (jj >= j0) & (jj < j1)
+                    lane[inside] &= ~mask[ii[inside] - i0, jj[inside] - j0]
+            if lane.any():
+                return False   # across other pins' lanes (loadPinLanes), which the search kept out of
             body = self.bodyKeep[layer, ii, jj]
             if not body.any():
                 continue
@@ -2871,40 +2962,25 @@ class Router:
     ESCAPE_PAST_MM = 0.15   # how far past a ball grid's courtyard a pair's escape runs
     ROW_RUN_MM = 4.0        # how far a pair leaving a row of pins runs on straight past them
 
-    def escapeGauge(self, reachMm=1.0, pitchMax=0.65):
-        """Before routing: per side of each fine-pitch row part (a QFN, QFP or SON with 16 or
-        more SMD pads at pitchMax or finer), how many of its connected pins have a straight
-        way out: a track at signal width from the pin's outer end, reachMm past it, clear of
-        every other net's copper and of other parts' bodies. A side whose pins have no way
-        out cannot escape however long the routing runs. [(ref, pitch, {side: (free, total)})]."""
+    def escapeGauge(self, reachMm=1.0):
+        """Before routing: per side of each fine-pitch row part (finePitchRows), how many of
+        its connected pins have a straight way out: a track at signal width from the pin's
+        outer end, reachMm past it along the pad's own axis, clear of every other net's
+        copper and of other parts' bodies. A side whose pins have no way out cannot escape
+        however long the routing runs. [(ref, pitch, {side: (free, total)})]."""
         names = {(0, -1): "north", (1, 0): "east", (0, 1): "south", (-1, 0): "west"}
         w = self.signalWidth()
         out = []
-        for ref, fp in sorted(self.m.footprints.items()):
-            pads = [p for p in fp.pads if p.smd]
-            if len(pads) < 16 or self.gridArray(ref) is not None:
-                continue
-            # pads stacked on one spot (a USB-C receptacle's A and B rows) are not a pitch
-            pitch = min((d for i, a in enumerate(pads) for b in pads[i + 1:]
-                         for d in (math.dist(a.center, b.center),) if d > 1e-3), default=0.0)
-            if not 0 < pitch <= pitchMax:
-                continue
+        for ref, pitch in self.finePitchRows():
+            fp = self.m.footprints[ref]
             sides = {}
-            for p in pads:
-                if not p.net or p.net in self.planeNets or len(self.m.nets.get(p.net, ())) < 2:
+            for p in fp.pads:
+                if not p.smd or not p.net or p.net in self.planeNets or len(self.m.nets.get(p.net, ())) < 2:
                     continue
-                # the pad's own long axis (a rotated part's pads are not along x or y),
-                # pointing away from the part's centre
-                c = list(p.poly.minimum_rotated_rectangle.exterior.coords)[:3]
-                sides2 = [(c[1][0] - c[0][0], c[1][1] - c[0][1]), (c[2][0] - c[1][0], c[2][1] - c[1][1])]
-                (lx, ly), (sx, sy) = sorted(sides2, key=lambda v: -math.hypot(*v))
-                length, width = math.hypot(lx, ly), math.hypot(sx, sy)
-                if length < 1.2 * width:
+                ax = self.rowPinAxis(p, fp)
+                if ax is None:
                     continue   # a square pad (an exposed pad, a corner pin): no row direction
-                u = (lx / length, ly / length)
-                if u[0] * (p.center[0] - fp.pos[0]) + u[1] * (p.center[1] - fp.pos[1]) < 0:
-                    u = (-u[0], -u[1])
-                half = length / 2
+                u, half, _ = ax
                 e0 = (p.center[0] + u[0] * half, p.center[1] + u[1] * half)
                 e1 = (e0[0] + u[0] * reachMm, e0[1] + u[1] * reachMm)
                 layer = p.layers[0]
@@ -2914,7 +2990,6 @@ class Router:
                                               local=self.courtyardRules)
                 if free:
                     win, mask = self.sp.segMask(e0, e1, w / 2)
-                    i0, j0, i1, j1 = win
                     if mask.size:
                         others = np.zeros_like(mask)
                         for bref, side, wwin, bmask in self.bodyRasters:
@@ -4550,12 +4625,16 @@ class Router:
     # ---- one connection ----------------------------------------------------------------
     def route(self, conn, layers, winPads=(2.0, 6.0, 25.0), negotiate=False, viaMm=None):
         """Route conn; returns ('ok', route) | ('fail', None) | ('conflict', victims). A
-        plane fanout that does not fit at its pad's width is tried once more thin."""
+        plane fanout that does not fit at its pad's width, or a power link that does not fit
+        necked to its pads' width, is tried once more thin (signal width)."""
         st, payload = self.routeOnce(conn, layers, winPads, negotiate, viaMm)
-        if st == "fail" and conn.b is None and conn.kind == "gnd" and not conn.thin \
-                and conn.net not in self.outerPourNets:   # only a supply fanout is drawn wide
+        if st == "fail" and not conn.thin:
+            wide = self.ruleForConn(conn)
             conn.thin = True
-            st, payload = self.routeOnce(conn, layers, winPads, negotiate, viaMm)
+            if self.ruleForConn(conn) != wide:
+                st, payload = self.routeOnce(conn, layers, winPads, negotiate, viaMm)
+            else:
+                conn.thin = False   # nothing thinner to try
         return st, payload
 
     def routeOnce(self, conn, layers, winPads, negotiate, viaMm):
