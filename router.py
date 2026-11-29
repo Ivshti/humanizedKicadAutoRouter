@@ -3746,13 +3746,23 @@ class Router:
                     near += seg.length / n
         return near / total if total else 0.0
 
+    def viaCount(self, c):
+        r = self.routes.get(c.rid)
+        return sum(1 for i in r.items if self.sp.items[i].kind == "via") if r else 0
+
+    def pairState(self, lead, follow):
+        """(difference in the two wires' via counts, coupling): a pair whose wires change
+        layer a different number of times is not matched, however long its tracks are."""
+        return abs(self.viaCount(lead) - self.viaCount(follow)), self.coupling(lead, follow)
+
     def repairPair(self, lead, follow, layers, winPads, viaMm):
-        """Rip both nets of a loosely coupled pair and route them again together; keep the
-        new pair only if it couples better."""
+        """Rip both nets of a pair that is loosely coupled or whose wires have different
+        via counts, and route them again together; keep the new pair only if its via counts
+        are closer (coupling no worse by more than 0.1), or as close and it couples better."""
         old = [self.routes.get(c.rid) for c in (lead, follow)]
         if any(r is None or self.children.get(r.rid) for r in old):
             return False
-        before = self.coupling(lead, follow)
+        vBefore, before = self.pairState(lead, follow)
         for r in old:
             r.oldItems = [self.sp.items[i] for i in r.items]
             self.rip(r.rid)
@@ -3763,8 +3773,10 @@ class Router:
             if st != "ok" or rt is None:
                 break
             new.append(rt)
-        if len(new) == 2 and self.coupling(lead, follow) > before + 0.1:
-            return True
+        if len(new) == 2:
+            vAfter, after = self.pairState(lead, follow)
+            if (vAfter < vBefore and after >= before - 0.1) or (vAfter <= vBefore and after > before + 0.1):
+                return True
         for rt in new:
             self.rip(rt.rid)
         for r in old:

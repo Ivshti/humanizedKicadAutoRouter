@@ -878,6 +878,28 @@ def reconnect(router, conns, log, deadline=None):
     return apart
 
 
+def relayPairs(router, log, since=None):
+    """Differential pairs that ended up apart, or whose wires change layer a different
+    number of times: both nets routed again, together. since: only pairs one of whose
+    routes was laid from that route id on (a pass that pushed routes aside one at a time).
+    Returns how many pairs were laid again."""
+    k = router.k
+    done = 0
+    pairs = {id(r.conn): r.conn for r in router.routes.values() if r.conn.pairLeader is not None}
+    for follow in pairs.values():
+        lead = follow.pairLeader
+        if since is not None and not any(c.rid is not None and c.rid >= since for c in (lead, follow)):
+            continue
+        vias = (router.viaCount(lead), router.viaCount(follow))
+        was = router.coupling(lead, follow)
+        if (was < 0.5 or vias[0] != vias[1]) and router.repairPair(lead, follow, layersFor(lead), winPadsFor(lead),
+                                                                   viaMmFor(lead, k)):
+            done += 1
+            log(f"pair {lead.net}/{follow.net}: coupled {was:.0%} -> {router.coupling(lead, follow):.0%}, "
+                f"vias {vias[0]}/{vias[1]} -> {router.viaCount(lead)}/{router.viaCount(follow)}")
+    return done
+
+
 def cleanup(router, log, deadline=None, rounds=2):
     """Second pass, as a person tidies a board: worst detours first, each leaf route ripped
     and searched again against the finished board."""
@@ -948,13 +970,7 @@ def cleanup(router, log, deadline=None, rounds=2):
     log(f"via tidying: {router.tidyVias()} vias moved in line with their pads")
     log(f"corners: {router.chamferCorners()} right angles cut into two 45-degree bends")
     audit(router, log, "via tidying")
-    # differential pairs that ended up apart: route both nets again, together
-    pairs = {id(r.conn): r.conn for r in router.routes.values() if r.conn.pairLeader is not None}
-    for follow in pairs.values():
-        lead = follow.pairLeader
-        was = router.coupling(lead, follow)
-        if was < 0.5 and router.repairPair(lead, follow, layersFor(lead), winPadsFor(lead), viaMmFor(lead, k)):
-            log(f"pair {lead.net}/{follow.net}: coupled {was:.0%} -> {router.coupling(lead, follow):.0%}")
+    relayPairs(router, log)
     if k.recheck and not (deadline and time.perf_counter() > deadline):
         # the finished board, worst routes first: a way that is clear now is taken
         t1 = time.perf_counter()
@@ -1274,6 +1290,7 @@ def main():
     if args.keep_copper:
         done = sum(1 for c in conns if router.connected(c))
         log(f"{done} of them are already made by the copper on the board")
+    pairs, skewBudget = {}, None
     if args.stitch_only:
         conns, unrouted = [], []
         log("stitch only: nothing is routed")
@@ -1379,6 +1396,10 @@ def main():
                 log("quality re-check after the GND repair: "
                     + "; ".join(f"{n} {a}->{b} {v0} vias {l0:.1f} mm -> {v1} vias {l1:.1f} mm"
                                 for n, a, b, (v0, l0), (v1, l1) in changed))
+        if stranded and pairs and relayPairs(router, log, since=mark):
+            # a pair wire pushed aside alone came back with its own vias: laid again as a
+            # pair, and matched again
+            router.matchPairs(pairs, skewBudget, log)
         fixed = sum(1 for c in stranded + repaired if router.connected(c)) + solid + freed
         if not fixed:
             break
