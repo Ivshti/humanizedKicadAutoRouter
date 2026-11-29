@@ -40,6 +40,10 @@ def instances(report):
             continue
         items = []
         for it in v.get("items", []):
+            if it.get("uuid", "").strip("0-") == "":
+                # KiCad names some errors' second item as an arbitrary footprint with a null
+                # uuid (U3 in one run, IC1 in the next): it does not identify the error
+                continue
             desc = NUM.sub(lambda m: f"{float(m.group()):.2f}", it.get("description", ""))
             pos = it.get("pos", {})
             items.append((desc, round(pos.get("x", 0.0), 2), round(pos.get("y", 0.0), 2)))
