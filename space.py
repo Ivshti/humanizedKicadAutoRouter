@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import shapely
-from native import edt, edtNear
+from native import MAX_CAP, edt, edtNear, kernel
 from shapely.geometry import LineString, Point, box
 
 NLAYERS = 4
@@ -231,6 +231,18 @@ class Space:
         I0, J0 = max(i0 - r, 0), max(j0 - r, 0)
         I1, J1 = min(i1 + r, self.H), min(j1 + r, self.W)
         src = self.fixed if fixedOnly else self.occ
+        cap = self.capCells(need)
+        if cap is not None and cap <= MAX_CAP and i1 > i0 and j1 > j0:
+            # the capped case, in one pass in the kernel (the same numbers as below)
+            out = np.empty((i1 - i0, j1 - j0), np.float32)
+            ownNets = np.array(own, np.int16)
+            mode = 0 if only is None else 2 if only == "coarse" else 1
+            if not kernel.foreignDist(src.ctypes.data, src.shape[0], self.H, self.W, -1 if layer is None else layer,
+                                      I0, J0, I1, J1, ownNets.ctypes.data, len(own),
+                                      self.fine.ctypes.data if mode else None, mode, cap, self.g,
+                                      out.ctypes.data, i0 - I0, j0 - J0, i1 - i0, j1 - j0):
+                out.fill(1e3)
+            return out
         sub = src[layer, I0:I1, J0:J1] if layer is not None else src[:, I0:I1, J0:J1]
         if only is not None:
             fine = self.fine[layer, I0:I1, J0:J1] if layer is not None else self.fine[:, I0:I1, J0:J1]
@@ -267,6 +279,15 @@ class Space:
         near = [(a, c) for a, c in local if a.distance(geom) <= reach] if local else ()
         mine = [c for a, c in near if a.intersects(geom)]
         minx, miny, maxx, maxy = geom.bounds
+
+        def apart(other, need):
+            """The two bounding boxes alone are `need` apart: no call for the exact distance."""
+            b = other.__dict__.get("_bounds")
+            if b is None:
+                b = other.__dict__["_bounds"] = other.geom.bounds
+            dx = max(b[0] - maxx, minx - b[2], 0.0)
+            dy = max(b[1] - maxy, miny - b[3], 0.0)
+            return dx * dx + dy * dy >= need * need
         bad = []
         for other in self.query(layers, (minx - reach, miny - reach, maxx + reach, maxy + reach)):
             if other.iid in ignore:
@@ -309,6 +330,6 @@ class Space:
                     need = min(cs)
             if other.kind == "edge":
                 need = self.edgeClearance
-            if geom.distance(other.geom) < need - 1e-4:
+            if not apart(other, need) and geom.distance(other.geom) < need - 1e-4:
                 bad.append(other)
         return bad

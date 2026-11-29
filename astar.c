@@ -49,7 +49,7 @@ static HeapItem heapPop(Heap *h) {
   return top;
 }
 
-// The open list: one unsorted bucket per unit of f, and a heap for the bucket being worked
+// The open list: unsorted buckets, eight per unit of f, and a heap for the bucket being worked
 // on. Cells still far from being expanded cost one append; only the few thousand entries of
 // the current bucket are ever sorted, so the sorting stays in the processor's cache however
 // large the search grows. Entries come out in order of f exactly as from one big heap
@@ -62,6 +62,7 @@ static int64_t curBucket = 0, maxBucket = -1;
 static int64_t bucketBytes = 0;   // memory held by bucket arrays
 static Heap heap = {0};
 #define MAX_BUCKETS ((int64_t)1 << 22)  // f past this shares the last bucket (still in order)
+#define BUCKETS_PER_UNIT 8.0f  // measured: 8 per unit of f is ~20 % faster than 1; 128 is slower
 #define KEEP_BUCKET_BYTES ((int64_t)256 << 20)
 
 // Empties the open list; its arrays are kept for the next search unless they have grown large.
@@ -83,7 +84,7 @@ static void openReset(void) {
 }
 
 static void openPush(float f, int32_t n) {
-  int64_t i = f > 0 ? (int64_t)f : 0;
+  int64_t i = f > 0 ? (int64_t)(f * BUCKETS_PER_UNIT) : 0;
   if (i >= MAX_BUCKETS) i = MAX_BUCKETS - 1;
   if (i <= curBucket) {  // the current bucket (or, the estimate not being consistent, before it)
     heapPush(&heap, f, n);
@@ -482,11 +483,14 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
   return (done[0] ? 2 : 0) | (border[0] ? 4 : 0) | (done[1] ? 8 : 0) | (border[1] ? 16 : 0);
 }
 
-// Squared distance to the nearest feature cell, exact up to `cap` cells; anything further
-// reads (cap + 1)^2. For tests of the form "at least r away" with r <= cap, which is all the
-// cost raster asks, this is a fraction of the work of the full transform: the distance down
-// each column, then for each cell the best of the columns within cap of it.
-void edtCap(const uint8_t *feat, int H, int W, int cap, float *out) {
+// Distance to the nearest feature cell, exact up to `cap` cells; anything further reads
+// cap + 1. For tests of the form "at least r away" with r <= cap, which is all the cost
+// raster asks, this is a fraction of the work of the full transform: the distance down each
+// column, then for each cell the best of the columns within cap of it.
+// Writes the h x w part that starts at (y0, x0), as sqrt(squared distance) * scale (scale 0:
+// the squared distance itself).
+static void capCore(const uint8_t *feat, int H, int W, int cap, float *out, int y0, int x0,
+                    int h, int w, float scale) {
   if (cap > 180) cap = 180;  // (cap+1)^2 + cap^2 must fit 16 bits
   const int P = cap, Wp = W + 2 * P;
   const uint16_t far = (uint16_t)(cap + 1), FAR2 = (uint16_t)((cap + 1) * (cap + 1));
@@ -514,9 +518,10 @@ void edtCap(const uint8_t *feat, int H, int W, int cap, float *out) {
     }
   }
   for (int x = 0; x < P; x++) row[x] = row[P + W + x] = FAR2;
-  for (int y = 0; y < H; y++) {
+  const float farOut = scale > 0 ? sqrtf((float)FAR2) * scale : (float)FAR2;
+  for (int y = y0; y < y0 + h; y++) {
     const uint16_t *v = vd + (int64_t)y * W;
-    float *o = out + (int64_t)y * W;
+    float *o = out + (int64_t)(y - y0) * w;
     uint16_t *c = row + P;
     uint16_t vmin = far;
     for (int x = 0; x < W; x++) {
@@ -524,7 +529,7 @@ void edtCap(const uint8_t *feat, int H, int W, int cap, float *out) {
       vmin = v[x] < vmin ? v[x] : vmin;
     }
     if (vmin > cap) {
-      for (int x = 0; x < W; x++) o[x] = (float)FAR2;
+      for (int x = 0; x < w; x++) o[x] = farOut;
       continue;
     }
     memcpy(acc, c, (size_t)W * sizeof(uint16_t));
@@ -538,7 +543,126 @@ void edtCap(const uint8_t *feat, int H, int W, int cap, float *out) {
         acc[x] = acc[x] < m ? acc[x] : m;
       }
     }
-    for (int x = 0; x < W; x++) o[x] = acc[x] > cap2 ? (float)FAR2 : (float)acc[x];
+    const uint16_t *ac = acc + x0;
+    if (scale > 0) {
+      for (int x = 0; x < w; x++) o[x] = ac[x] > cap2 ? farOut : sqrtf((float)ac[x]) * scale;
+    } else {
+      for (int x = 0; x < w; x++) o[x] = ac[x] > cap2 ? farOut : (float)ac[x];
+    }
   }
   free(vd); free(row); free(acc);
+}
+
+// Squared distance to the nearest feature cell, exact up to `cap` cells, (cap + 1)^2 beyond.
+void edtCap(const uint8_t *feat, int H, int W, int cap, float *out) {
+  capCore(feat, H, W, cap, out, 0, 0, H, W, 0);
+}
+
+// Distance (cells * scale) from each cell of a window to the nearest copper that is not the
+// searching net's, exact up to `cap` cells. occ: the ownership raster, layers x Hf x Wf; the
+// window is rows I0..I1 and columns J0..J1 of layer `layer`, or of every layer at once
+// (layer < 0: a through via). A cell is foreign copper when its owner is not 0 and not one
+// of `own`. fine + fineMode: 1 counts only copper marked fine, 2 only copper not marked.
+// The h x w part starting at (y0, x0) of the window is written. Returns 0 when the window
+// holds no foreign copper at all (out is then left alone).
+int foreignDist(const int16_t *occ, int layers, int Hf, int Wf, int layer, int I0, int J0, int I1,
+                int J1, const int16_t *own, int nOwn, const uint8_t *fine, int fineMode, int cap,
+                float scale, float *out, int y0, int x0, int h, int w) {
+  const int H = I1 - I0, W = J1 - J0;
+  const int64_t planeF = (int64_t)Hf * Wf;
+  uint8_t *taken = (uint8_t *)calloc((size_t)H * W, 1);
+  const int16_t o0 = nOwn > 0 ? own[0] : 0, o1 = nOwn > 1 ? own[1] : o0;
+  int any = 0;
+  for (int l = layer < 0 ? 0 : layer; l < (layer < 0 ? layers : layer + 1); l++) {
+    for (int y = 0; y < H; y++) {
+      const int16_t *r = occ + l * planeF + (int64_t)(I0 + y) * Wf + J0;
+      const uint8_t *fr = fine ? fine + l * planeF + (int64_t)(I0 + y) * Wf + J0 : NULL;
+      uint8_t *t = taken + (int64_t)y * W;
+      uint8_t rowAny = 0;
+      for (int x = 0; x < W; x++) {
+        const int16_t v = r[x];
+        uint8_t f = (uint8_t)(v != 0 && v != o0 && v != o1);
+        if (f && nOwn > 2)
+          for (int k = 2; k < nOwn; k++)
+            if (v == own[k]) f = 0;
+        if (fr) f &= (uint8_t)(fineMode == 1 ? fr[x] != 0 : fr[x] == 0);
+        t[x] |= f;
+        rowAny |= f;
+      }
+      any |= rowAny;
+    }
+  }
+  if (any) capCore(taken, H, W, cap, out, y0, x0, h, w, scale);
+  free(taken);
+  return any;
+}
+
+// One layer of a search's cost raster, in one pass over the window. A cell is open when the
+// track fits (dist >= rW, or >= rN inside a neck zone) and nothing keeps it out; its cost is
+// the layer's multiplier plus history plus thermal-spoke cost, times the discounts and
+// penalties that apply; a closed cell costs -1. dFix (negotiation): open is judged against
+// fixed copper only, and cells that are open only because of that pay softMult. Optional
+// rasters are NULL when they do not apply. Rasters with a stride are windows of whole-board
+// arrays (the stride is the board's width).
+void layerCost(int h, int w, const float *dAll, const float *dFix, float rW, float rN,
+               const uint8_t *neck, const uint8_t *trackKeep, int64_t keepStride,
+               const uint8_t *frontNear, const uint8_t *bodyKeep, int64_t bodyStride,
+               const uint8_t *escape, const float *thermal, int64_t thermalStride, int thermalHard,
+               const uint8_t *nearPad, float mult, const float *hist, int64_t histStride,
+               const uint8_t *hugOwn, const uint8_t *hugOther, float attractMult, float hugMult,
+               const uint8_t *pair, float pairMult, const uint8_t *inside, float corridorOut,
+               float softMult, float *cost, uint8_t *wideOk) {
+  for (int y = 0; y < h; y++) {
+    const int64_t o = (int64_t)y * w;
+    const uint8_t *tk = trackKeep + y * keepStride;
+    const uint8_t *bk = bodyKeep ? bodyKeep + y * bodyStride : NULL;
+    const float *th = thermal ? thermal + y * thermalStride : NULL;
+    const float *hi = hist + y * histStride;
+    for (int x = 0; x < w; x++) {
+      const int64_t i = o + x;
+      const int nk = neck && neck[i];
+      const float d = dAll[i];
+      int ok = d >= rW || (nk && d >= rN);
+      int wide = d >= rW;
+      int soft = 0;
+      if (dFix) {
+        const float f = dFix[i];
+        const int okFix = f >= rW || (nk && f >= rN);
+        soft = okFix && !ok;
+        ok = okFix;
+        wide = f >= rW;
+      }
+      wideOk[i] = (uint8_t)wide;
+      if (tk[x]) ok = 0;
+      if (frontNear && frontNear[i]) ok = 0;
+      const int esc = escape[i];
+      if (bk && bk[x] && !esc) ok = 0;
+      if (th && thermalHard && th[x] > 0 && !nearPad[i]) ok = 0;
+      if (!ok) {
+        cost[i] = -1;
+        continue;
+      }
+      float c = mult;
+      c += hi[x];
+      if (th) c += th[x];
+      if (hugOwn) {
+        if (hugOwn[i]) c *= attractMult;
+        else if (hugOther[i]) c *= hugMult;
+      }
+      if (pair && pair[i]) c *= pairMult;
+      if (inside && !inside[i] && !esc) c *= corridorOut;
+      if (soft) c *= softMult;
+      cost[i] = c;
+    }
+  }
+}
+
+// The smallest value above 0 in a (the cheapest free cell of a cost raster); 0 if there is none.
+float minPositive(const float *a, int64_t n) {
+  float m = INFINITY;
+  for (int64_t i = 0; i < n; i++) {
+    const float v = a[i] > 0 ? a[i] : INFINITY;
+    m = v < m ? v : m;
+  }
+  return m == INFINITY ? 0 : m;
 }

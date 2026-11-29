@@ -26,6 +26,14 @@ def _load():
                         ctypes.c_int, ctypes.c_int64, P]
     k.edt2d.restype = None
     k.edt2d.argtypes = [P, ctypes.c_int, ctypes.c_int, P]
+    F, I, L = ctypes.c_float, ctypes.c_int, ctypes.c_int64
+    k.foreignDist.restype = I
+    k.foreignDist.argtypes = [P, I, I, I, I, I, I, I, I, P, I, P, I, I, F, P, I, I, I, I]
+    k.layerCost.restype = None
+    k.layerCost.argtypes = [I, I, P, P, F, F, P, P, L, P, P, L, P, P, L, I, P, F, P, L, P, P, F, F, P, F, P, F,
+                            F, P, P]
+    k.minPositive.restype = F
+    k.minPositive.argtypes = [P, L]
     k.edtCap.restype = None
     k.edtCap.argtypes = [P, ctypes.c_int, ctypes.c_int, ctypes.c_int, P]
     return k
