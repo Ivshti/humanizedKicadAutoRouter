@@ -1,2 +1,5 @@
 build/
 __pycache__/
+bench/data
+bench/runs/
+bench/boards/local.json

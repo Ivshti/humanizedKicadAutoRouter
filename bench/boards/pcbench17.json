@@ -1,0 +1,70 @@
+[
+ {
+  "name": "CubeSAT-Reaction-Wheel_Edison_Motor_Servo",
+  "pcbench": "CubeSAT-Reaction-Wheel_Edison_Motor_Servo"
+ },
+ {
+  "name": "phone_rtty_interface_phone_rtty_rev_a",
+  "pcbench": "phone_rtty_interface_phone_rtty_rev_a"
+ },
+ {
+  "name": "kitspace_Potentiometer_mount_4LED",
+  "pcbench": "kitspace_Potentiometer_mount_4LED"
+ },
+ {
+  "name": "Hardware_Playground_serial_gw_ATMEGA328P",
+  "pcbench": "Hardware_Playground_serial_gw_ATMEGA328P"
+ },
+ {
+  "name": "Radio-FM-TEA5767_radio_tea5767",
+  "pcbench": "Radio-FM-TEA5767_radio tea5767"
+ },
+ {
+  "name": "kitspace_sympetrum-v2_FF1.1",
+  "pcbench": "kitspace_sympetrum-v2%20FF1.1"
+ },
+ {
+  "name": "AmpOne_dev-AmpOne",
+  "pcbench": "AmpOne_dev-AmpOne"
+ },
+ {
+  "name": "kitspace_40-channel-hv-switching-board",
+  "pcbench": "kitspace_40-channel-hv-switching-board"
+ },
+ {
+  "name": "mechkeys_58r-mxalps",
+  "pcbench": "mechkeys_58r-mxalps"
+ },
+ {
+  "name": "CoreOne-xCORE200-Original_CoreOne",
+  "pcbench": "CoreOne-xCORE200-Original_CoreOne"
+ },
+ {
+  "name": "TCKB_Kicad_TCKB",
+  "pcbench": "TCKB_Kicad_TCKB"
+ },
+ {
+  "name": "mechkeys_LFK78",
+  "pcbench": "mechkeys_LFK78"
+ },
+ {
+  "name": "rxadc_14_rxadc_14",
+  "pcbench": "rxadc_14_rxadc_14"
+ },
+ {
+  "name": "kitspace_teensy-fx",
+  "pcbench": "kitspace_teensy-fx"
+ },
+ {
+  "name": "kitspace_PSLab",
+  "pcbench": "kitspace_PSLab"
+ },
+ {
+  "name": "newer-motor-controllers_busparts",
+  "pcbench": "newer-motor-controllers_busparts"
+ },
+ {
+  "name": "EUC-VESC_electronics_sept",
+  "pcbench": "EUC-VESC_electronics_sept"
+ }
+]

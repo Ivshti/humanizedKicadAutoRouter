@@ -25,6 +25,7 @@ Your input board is never modified.
 - [How it routes](#how-it-routes)
 - [House rules it follows](#house-rules-it-follows)
 - [Reviewing the result](#reviewing-the-result)
+- [Measuring a change](#measuring-a-change)
 - [Limits today](#limits-today)
 - [Open items](#open-items)
 
@@ -522,6 +523,19 @@ model holds at those points, and `HR_PROBE_NET=NAME` lists every route of a
 net, after each phase.
 
 ---
+
+## Measuring a change
+
+`bench/` routes a fixed set of boards (open-source boards from PCBench, plus your own) and
+judges every result with KiCad's DRC: clean or not, unconnected items, DRC errors added,
+corner style, time and memory, side by side with another run or commit. See
+[bench/README.md](bench/README.md).
+
+```sh
+bench/fetch_pcbench.sh
+python3 bench/bench.py bench/boards/mini.json bench/runs/mine
+python3 bench/compare.py bench/runs/mine
+```
 
 ## Limits today
 
