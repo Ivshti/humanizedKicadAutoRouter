@@ -289,7 +289,11 @@ def existingCopper(board):
             continue
         layer = LAYER_BY_NAME.get(t.GetLayerName())
         if layer is None:
-            raise ValueError(f"track of {net} on {t.GetLayerName()}: only 4-layer boards are supported")
+            if not t.IsOnCopperLayer():
+                raise ValueError(f"track of {net} on {t.GetLayerName()}, not a copper layer")
+            # deeper inner layers (In3.Cu and on): no signal is routed there, but the copper
+            # still blocks through vias, so it is modelled on an inner layer of the raster
+            layer = IN2
         w = t.GetWidth() / NM
         if t.GetClass() == "PCB_ARC":
             a, m, b = mm(t.GetStart()), mm(t.GetMid()), mm(t.GetEnd())
@@ -372,6 +376,8 @@ def readCourtyardClearances(druPath):
         if not m:
             continue
         mm = float(m.group(1)) * (0.0254 if m.group(2) == "mil" else 1.0)
-        for ref in re.findall(r"insideCourtyard\('([^']+)'\)", rule):
+        # insideCourtyard and intersectsCourtyard alike: the router applies the clearance
+        # wherever either item touches the courtyard
+        for ref in re.findall(r"(?:inside|intersects)Courtyard\('([^']+)'\)", rule):
             out[ref] = mm
     return out
