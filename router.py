@@ -333,6 +333,8 @@ class Router:
     def signalWidth(self):
         return self.k.signalWidth or self.m.classes["Default"].width
 
+    SIGNAL_NECK_MIN = 0.1   # mm: the thinnest a signal necks to when the board sets no minimum
+
     def ruleFor(self, net):
         cls = self.m.netClass.get(net, "Default")
         nc = self.m.classes[cls]
@@ -342,7 +344,11 @@ class Router:
             # power may neck to signal width at its pins (fine-pitch regulators)
             w, narrow = max(self.k.powerWidth[pc], nc.width), min(nc.width, sig)
         elif cls == "Default":
-            w, narrow = sig, nc.width
+            # a signal may neck, within neckMm of a pin narrower than it, down to the board's
+            # minimum track width: a 0.4 mm track cannot leave a 0.5 mm pitch QFP's pin
+            # straight out at full width without breaking clearance to the next pin, and a
+            # person necks it there (TCKB's STM32s, CoreOne's xCORE-200)
+            w, narrow = sig, min(nc.width, max(self.m.minTrack, self.SIGNAL_NECK_MIN))
         else:
             w = narrow = nc.width
         return NetRule(w, min(narrow, w), nc.clearance, nc.viaDia, nc.viaDrill, cls)

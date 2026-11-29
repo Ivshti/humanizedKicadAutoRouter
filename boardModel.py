@@ -148,6 +148,7 @@ class Model:
                                  # a track: text, logos and shapes drawn on a copper layer
     outlineGuessed: bool = False  # no closed board outline: a box around the parts stands in
     edgeShapes: list = field(default_factory=list)  # with a guessed outline: the Edge.Cuts shapes there are
+    minTrack: float = 0.0        # the board's minimum track width (design rules), mm
     layerZ: dict = field(default_factory=dict)   # layer index -> depth of its copper's middle, mm
     viaHeight: bool = False      # KiCad counts a via's barrel in a net's length (use_height_for_length_calcs)
 
@@ -265,6 +266,7 @@ def loadModel(board, proPath):
                   rules["min_hole_clearance"], rules["min_hole_to_hole"],
                   rules["min_copper_edge_clearance"])
     model.copperLayers = board.GetCopperLayerCount()
+    model.minTrack = float(rules.get("min_track_width") or 0.0)
     model.copper = copperDrawings(board)
     model.outlineGuessed = outlineGuessed
     ds = board.GetDesignSettings()
