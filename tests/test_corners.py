@@ -4,7 +4,8 @@
 
 Net A leaves its pad diagonally, steps a stub of a flat and comes back diagonally, a V
 around net B's pad: the V's point gets a straight across it, kept clear of B's pad. Net C
-turns a square corner: it gets a diagonal across it.
+turns a square corner: it gets a diagonal across it, but not when another track of C
+ends on the corner's leg (a tap): the cut would leave it hanging.
 """
 import json
 import math
@@ -118,6 +119,15 @@ if __name__ == "__main__":
     check((12, 4) in ends and (16, 8) in ends, "the pads' ends stay where they were")
     length = sum(math.dist(*s) for s in segs)
     check(length < 8.0, f"and the corner is shorter ({length:.2f} mm < 8)")
+    # a tap of C ends on the middle of the corner's first leg: cutting would leave it hanging
+    r = Router(model, Knobs(), lambda m: None)
+    sc = lay(r, "C", [(12, 4), (12, 8), (16, 8)], 2)
+    tap = r.trackItem("C", 0, (10.0, 7.0), (12.0, 7.0), 0.2, 0.15, 99)
+    r.sp.add(tap)
+    r.netItems.setdefault(tap.net, set()).add(tap.iid)
+    before = polyline(r, sc)
+    n = r.chamferCorners()
+    check(n == 0 and polyline(r, sc) == before, f"a corner whose leg carries a tap is not cut ({n})")
     if FAILS:
         print(f"FAIL: {len(FAILS)} checks")
         sys.exit(1)

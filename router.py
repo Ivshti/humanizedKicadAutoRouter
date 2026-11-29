@@ -88,6 +88,9 @@ class Knobs:
                                  # straight between its pads, at exact clearance: a person's
                                  # "jump" (the Ambire signer's owner, 2026-10-23)
     jumpMult: float = 1.3        # cost of a cell in such a jump channel
+    ownBodyMult: float = 2.5     # a module's own net pays this much more per mm under the
+                                 # module's body (pinnedBodies): its lanes when they save real
+                                 # length or vias, not a weave through the pad field
     nudge: bool = False          # the designer's copper may be nudged aside, the way a person
                                  # makes room: a blocking piece is lifted, the blocked route laid,
                                  # and the piece laid again along its old path (Router.nudge)
@@ -116,6 +119,9 @@ class Knobs:
     topDiagonal: str = "auto"    # the top layer's main diagonal: "/", "\\" or "auto" (planned)
     corridorShare: float = 0.75  # a corridor tile another group runs through, while it has room
     viaCleanupMult: float = 4.0  # the last cleanup pass prices vias this much higher
+    recheck: bool = True         # last: the worst routes searched again on the finished board
+                                 # (Router.recheck), kept only when better
+    recheckTop: int = 30         # how many of the worst routes that pass tries
     straightenMult: float = 4.0  # the straightening pass prices corners this much higher
     pairStartMm: float = 1.2     # a pair may start this far from the midpoint of its two pads
     joinMm: float = 6.0          # bundle members whose ends are this close share a corridor
@@ -523,6 +529,8 @@ class Router:
         self.bodyKeep = np.zeros((self.NL, sp.H, sp.W), bool)
         self.bodyViaKeep = np.zeros((sp.H, sp.W), bool)
         self.bodies = []
+        self.bodyRasters = []    # (ref, side, win, mask) per body, as self.bodies
+        self.pinnedBodies = set()   # refs of modules their own nets may pass under
         for fp in self.m.footprints.values():
             crt = fp.courtyard
             if crt is None or crt.is_empty:
@@ -538,10 +546,17 @@ class Router:
                 continue
             self.bodies.append((fp.ref, fp.side, body))
             win, mask = sp.rasterMask(body)
+            self.bodyRasters.append((fp.ref, fp.side, win, mask))
             i0, j0, i1, j1 = win
             self.bodyKeep[fp.side, i0:i1, j0:j1] |= mask
             if antenna:
                 self.bodyViaKeep[i0:i1, j0:j1] |= mask
+            elif any(p.net and p.net not in self.planeNets and body.contains(Point(p.center))
+                     for p in self.padsOfRef.get(fp.ref, ())):
+                # a module with pins under its body (an LGA module's inner rows, a ball
+                # grid): its own nets may run under it, between its pads, the way a
+                # designer runs a module's own lines in the lanes between its pad rows
+                self.pinnedBodies.add(fp.ref)
         self.jumpChannels = self.findJumpChannels() if k.jumps else []
         self.thermalCost = np.zeros((self.NL, sp.H, sp.W), np.float32)
         for pad in self.m.nets.get("GND", []) if "GND" in self.planeNets else []:
@@ -731,17 +746,25 @@ class Router:
             inside = None
             if conn.corridor is not None and l in self.corridors.index:
                 inside = u8(self.corridors.fine(conn.corridor, self.corridors.index[l], win))
-            body = None if plane else self.boardRaster(self.bodyKeep, bool)[l, i0:i1, j0:j1]
+            # body keep-outs: every body on this side, except a pinned module's own nets may
+            # run under it (in the lanes between its pad rows) at ownBodyMult
+            body = ownBody = None
+            if not plane:
+                body = u8(self.bodyKeepFor(conn, l, win))
+                ownBody = self.bodyKeep[l, i0:i1, j0:j1] & ~body & ~escape.astype(bool)
             thermal = None if plane else self.boardRaster(self.thermalCost, np.float32)[l, i0:i1, j0:j1]
             # everything a cell's cost is made of, in one pass (see layerCost in astar.c)
             self.kernel.layerCost(
                 h, w, dAll.ctypes.data, ptr(dFix), rW, rN, ptr(neck),
                 self.boardRaster(sp.trackKeep, bool)[l, i0:i1, j0:j1].ctypes.data, sp.W, ptr(frontNear),
-                ptr(body), sp.W, escape.ctypes.data, ptr(thermal), sp.W, int(hard), ptr(nearPad),
+                ptr(body), w, escape.ctypes.data, ptr(thermal), sp.W, int(hard), ptr(nearPad),
                 mult, self.boardRaster(self.hist, np.float32)[l, i0:i1, j0:j1].ctypes.data, sp.W,
                 ptr(hug[0][li]) if hug is not None else None, ptr(hug[1][li]) if hug is not None else None,
                 k.attractMult, k.hugMult, ptr(pair[0][li]) if pair is not None else None, k.pairMult,
                 ptr(inside), k.corridorOut, 1.0 + k.negotiatePenalty, cost[li].ctypes.data, wideOk[li].ctypes.data)
+            if ownBody is not None and ownBody.any():
+                cl = cost[li]
+                cl[ownBody & (cl > 0)] *= k.ownBodyMult
             self.nudgeHugCells(conn, l, win, cost[li])
         # own pad interiors: always enterable by a track that stays inside the pad
         for it in endPads:
@@ -840,8 +863,12 @@ class Router:
                 front |= cells
         if front.any():   # a keep-out: the track's edge, not its centre, stays out
             ok &= edt(front) * g >= rule.width / 2 + m
+        ownBody = None
         if not plane:
-            ok &= ~(self.bodyKeep[l, i0:i1, j0:j1] & ~escape)
+            keep = self.bodyKeepFor(conn, l, win)
+            ok &= ~(keep & ~escape)
+            # under its own module's body (bodyKeepFor lets it in): at a price
+            ownBody = self.bodyKeep[l, i0:i1, j0:j1] & ~keep & ~escape
             if k.thermalHard:
                 ok &= ~(self.thermalCost[l, i0:i1, j0:j1] > 0) | (padDist < 0.3)
         c = np.full((h, w), mult, np.float32)
@@ -860,6 +887,8 @@ class Router:
         if soft is not None:
             c[soft] *= (1.0 + k.negotiatePenalty)
         c[jump] *= k.jumpMult
+        if ownBody is not None and ownBody.any():
+            c[ownBody] *= k.ownBodyMult
         c[~ok] = -1
         return c, wide
 
@@ -880,6 +909,21 @@ class Router:
             if c1 > c0 and d1 > d0:
                 near[c0 - i0:c1 - i0, d0 - j0:d1 - j0] |= am[c0 - aw[0]:c1 - aw[0], d0 - aw[1]:d1 - aw[1]]
         cost[near & (cost > 0)] *= self.k.nudgeHug
+
+    def bodyKeepFor(self, conn, l, win):
+        """Cells of win on layer l under a module or antenna body that conn's tracks stay
+        out of: every body on that side, except that of a pinned module (pinnedBodies) one
+        of conn's own pads belongs to. Tracks of other nets still keep out from under it."""
+        i0, j0, i1, j1 = win
+        keep = self.bodyKeep[l, i0:i1, j0:j1]
+        own = {p.ref for p in (conn.a, conn.b) if p is not None} & self.pinnedBodies
+        if not any(ref in own and side == l for ref, side, _, _ in self.bodyRasters):
+            return keep
+        keep = np.zeros_like(keep)
+        for ref, side, wwin, mask in self.bodyRasters:
+            if side == l and ref not in own:
+                self.blit(keep, win, wwin, mask)
+        return keep
 
     def pairBand(self, conn, rule, win, layers):
         """For a differential pair net whose partner is already routed: cells at the pair
@@ -1330,9 +1374,55 @@ class Router:
         return (0 if abs(dx) < 1e-6 else (1 if dx > 0 else -1),
                 0 if abs(dy) < 1e-6 else (1 if dy > 0 else -1))
 
+    @staticmethod
+    def sharp(h1, h2):
+        """Whether going on along heading h2 after h1 is a turn of more than 90 degrees (an
+        acute corner in the copper). Either may be None (no piece there)."""
+        return h1 is not None and h2 is not None and h1 != (0, 0) and h2 != (0, 0) \
+            and h1[0] * h2[0] + h1[1] * h2[1] < 0
+
     def segOk(self, conn, layer, p, q, width, rule):
         it = self.trackItem(conn.net, layer, p, q, width, rule.clearance, 0)
         return not self.check(it)
+
+    def conventionsOk(self, conn, layer, pts):
+        """Whether a polyline keeps out from under a module or antenna body, as the search
+        raster holds a route to and the exact check does not know (but its own pinned
+        module's, and within escapeMm of its own pads). A shortcut that passes the exact
+        check can otherwise cut straight under a module the search went round. (Thermal
+        spoke corridors are left out on purpose: shortcuts have always crossed them, and
+        holding every route to them made the copper visibly less tidy.)"""
+        if conn.net in self.planeNets or len(pts) < 2:
+            return True
+        sp, g = self.sp, self.k.grid
+        own = {p.ref for p in (conn.a, conn.b) if p is not None} & self.pinnedBodies
+        pads = [p for p in (conn.a, conn.b) if p is not None and hasattr(p, "poly")]
+        for a, b in zip(pts, pts[1:]):
+            n = max(2, int(math.dist(a, b) / g) + 2)
+            xs = np.linspace(a[0], b[0], n)
+            ys = np.linspace(a[1], b[1], n)
+            ii = np.clip(np.rint((ys - sp.y0) / g).astype(int), 0, sp.H - 1)
+            jj = np.clip(np.rint((xs - sp.x0) / g).astype(int), 0, sp.W - 1)
+            body = self.bodyKeep[layer, ii, jj]
+            if not body.any():
+                continue
+            if own:
+                body = self.otherBody(own, layer, ii, jj)
+            for k in np.flatnonzero(body):
+                d = min((pd.poly.distance(Point(xs[k], ys[k])) for pd in pads), default=1e3)
+                if d >= self.k.escapeMm:
+                    return False
+        return True
+
+    def otherBody(self, own, layer, ii, jj):
+        """Of these cells, those under a body on layer that is not one of `own`."""
+        out = np.zeros(len(ii), bool)
+        for ref, side, (i0, j0, i1, j1), mask in self.bodyRasters:
+            if ref in own or side != layer:
+                continue
+            inside = (ii >= i0) & (ii < i1) & (jj >= j0) & (jj < j1)
+            out[inside] |= mask[ii[inside] - i0, jj[inside] - j0]
+        return out
 
     def pathOk(self, conn, layer, pts, width, rule):
         return all(a == b or self.segOk(conn, layer, a, b, width, rule) for a, b in zip(pts, pts[1:]))
@@ -1343,7 +1433,22 @@ class Router:
         planned as necks may narrow. `before`/`after`: the headings the run arrives with
         and leaves in, so a shortcut's corner lands where a bend already is. `onTrack`:
         whether the run's first / last point is a T junction on another track, where the
-        piece that meets it must not be shorter than MIN_LEG."""
+        piece that meets it must not be shorter than MIN_LEG.
+
+        The exact check knows nothing of the search's conventions, nor of the angle a
+        shortcut makes with the pieces round it. When the greedy result turns back by more
+        than 90 degrees anywhere (a straight across a U turn's corner meeting the far leg
+        at 45 degrees: the lte-tracker v3 board's XIN at U1.20), or cuts under a body the
+        search went round (conventionsOk), the run is pulled again with every shortcut
+        held to both; otherwise the greedy result stands."""
+        out, widths = self.pullTightOnce(conn, layer, pts, wide, rule, before, after, onTrack, False)
+        hs = ([before] if before is not None else []) + \
+            [self.heading(a, b) for a, b in zip(out, out[1:]) if a != b] + ([after] if after is not None else [])
+        if any(self.sharp(h1, h2) for h1, h2 in zip(hs, hs[1:])) or not self.conventionsOk(conn, layer, out):
+            out, widths = self.pullTightOnce(conn, layer, pts, wide, rule, before, after, onTrack, True)
+        return out, widths
+
+    def pullTightOnce(self, conn, layer, pts, wide, rule, before, after, onTrack, careful):
         def width(a, b, wideHere):
             return rule.width if wideHere else self.pickWidth(conn, layer, a, b, rule)
         if len(pts) <= 2:
@@ -1368,11 +1473,17 @@ class Router:
                         score -= 1
                     cands.append((score, path))
                 for _, path in sorted(cands, key=lambda c: c[0]):
+                    # careful: a shortcut must not fold back on the piece before it or the
+                    # raw piece after it
+                    if careful and (self.sharp(incoming, self.heading(path[0], path[1])) or
+                                    self.sharp(self.heading(path[-2], path[-1]), outgoing)):
+                        continue
                     if kidx == 0 and onTrack[0] and math.dist(path[0], path[1]) < self.MIN_LEG:
                         continue
                     if j == len(pts) - 1 and onTrack[1] and math.dist(path[-2], path[-1]) < self.MIN_LEG:
                         continue
-                    if not self.pathOk(conn, layer, path, wj, rule):
+                    if not self.pathOk(conn, layer, path, wj, rule) or \
+                            (careful and not self.conventionsOk(conn, layer, path)):
                         continue
                     # a shortcut out of a neck must not carry the neck's width past it
                     if not wideHere and any(width(a, b, False) < rule.width - 1e-6
@@ -1545,6 +1656,86 @@ class Router:
                 return [], it
         return [], None
 
+    SPOKE_COS = math.cos(math.radians(89))   # two tracks leaving a pad closer than this
+
+    def offSpoke(self, conn, layer, pts, widths, rule, owner):
+        """A route end on a pad's centre (pts[-1]) whose last leg leaves the centre less than
+        90 degrees from a track of the net already there makes a sharp wedge of bare board
+        at the pad, as two connections drawn on to one pad from the same side do (the
+        lte-tracker v3 board's USB_VDD at Q4.2, +1V1 at C2.1). A person ends the second one
+        on the first: the piece before the last leg runs on, in a straight line, until it
+        meets that track square on, or else the last leg turns to meet it square on (a
+        route that comes straight off a via, the lte-tracker v3 board's USB_DM at U14.4).
+        Failing that, a last leg that lies wholly inside the pad is dropped (the end then
+        stays on the pad's copper, short of its centre).
+        Returns (pts, widths, owner), owner what the end now lands on."""
+        if owner is None or owner.kind != "pad" or len(pts) < 2 or widths is None:
+            return pts, widths, owner
+        c = owner.pad.center
+        if math.dist(pts[-1], c) > 1e-4:
+            return pts, widths, owner
+        nid = self.netId[conn.net]
+
+        def unitv(p, q):
+            L = math.dist(p, q)
+            return ((q[0] - p[0]) / L, (q[1] - p[1]) / L) if L > 1e-9 else None
+        out = unitv(c, pts[-2])
+        if out is None:
+            return pts, widths, owner
+        sharp = []
+        for it in self.sp.query([layer], (c[0] - 1e-3, c[1] - 1e-3, c[0] + 1e-3, c[1] + 1e-3)):
+            if it.kind != "track" or it.net != nid or layer not in it.layers:
+                continue
+            a, b = it.pts
+            far = b if math.dist(a, c) < 1e-4 else (a if math.dist(b, c) < 1e-4 else None)
+            u = unitv(c, far) if far is not None else None
+            if u is not None and out[0] * u[0] + out[1] * u[1] > self.SPOKE_COS:
+                sharp.append((it, far, u))
+        if not sharp:
+            return pts, widths, owner
+        P, prev = pts[-2], (pts[-3] if len(pts) >= 3 else None)
+        h = unitv(prev, P) if prev is not None else None
+        inside = owner.geom.buffer(-1e-3)
+
+        def onSpoke(X, far, u):
+            t = (X[0] - c[0]) * u[0] + (X[1] - c[1]) * u[1]
+            return 1e-4 < t <= math.dist(c, far) + 1e-6
+
+        def join(extendOnly):
+            for it, far, u in sharp:
+                cands = []
+                # the piece before the last leg runs on to the track, square on
+                if extendOnly and h is not None and abs(h[0] * u[0] + h[1] * u[1]) < 1e-6:
+                    X = self.lineCross(prev, P, c, far)
+                    if X is not None and (X[0] - P[0]) * h[0] + (X[1] - P[1]) * h[1] > 1e-6:
+                        cands.append((X, True))
+                # or the last leg turns to meet it square on (no shorter than MIN_LEG)
+                t = (P[0] - c[0]) * u[0] + (P[1] - c[1]) * u[1]
+                X = (c[0] + u[0] * t, c[1] + u[1] * t)
+                if not extendOnly and math.dist(P, X) >= self.MIN_LEG and self.octilinear(P, X) and \
+                        not self.sharp(self.heading(prev, P) if prev is not None else None, self.heading(P, X)):
+                    cands.append((X, False))
+                for X, extend in cands:
+                    if not onSpoke(X, far, u):
+                        continue   # not on that track
+                    X = (round(X[0], 6), round(X[1], 6))
+                    inPad = inside.contains(Point(X))
+                    if conn.amps > 0 and not inPad:
+                        continue   # current lands on its own pad, never on a tap (search's okLand)
+                    if extend:
+                        if self.segOk(conn, layer, prev, X, widths[-2], rule):
+                            return pts[:-2] + [X], widths[:-1], (owner if inPad else it)
+                    elif self.segOk(conn, layer, P, X, widths[-1], rule):
+                        return pts[:-1] + [X], list(widths), (owner if inPad else it)
+            return None
+        done = join(True)
+        if done is not None:
+            return done
+        # the end left on the pad must have its whole end cap on the pad's copper
+        if len(pts) >= 3 and owner.geom.buffer(-widths[-2] / 2).contains(Point(P)):
+            return pts[:-1], widths[:-1], owner
+        return join(False) or (pts, widths, owner)
+
     # ---- commit ------------------------------------------------------------------------
     def buildItems(self, conn, res, rid):
         rule = res["rule"]
@@ -1574,6 +1765,15 @@ class Router:
                 wide = wide + [self.entryWide] * len(e)
             raw = list(pts)
             pts, widths = self.pullTight(conn, layer, pts, wide, rule, onTrack=onTrack)
+            # a pad end whose last leg meets a track of the net already leaving the pad's
+            # centre at under 90 degrees: on to that track instead, or stop in the pad
+            if ri == len(runs) - 1 and not res["terminalVia"]:
+                pts, widths, res["dstOwner"] = self.offSpoke(conn, layer, pts, widths, rule,
+                                                             res.get("dstOwner"))
+            if ri == 0:
+                rp, rw, res["srcOwner"] = self.offSpoke(conn, layer, pts[::-1], widths[::-1], rule,
+                                                        res.get("srcOwner"))
+                pts, widths = rp[::-1], rw[::-1]
             if os.environ.get("HR_TRACE_NET") == conn.net:
                 self.log(f"trace {conn.net} {conn.a.ref}.{conn.a.num}->{conn.b.ref + '.' + conn.b.num if conn.b else 'plane'} "
                          f"layer {layer} run {ri}: raw {raw} -> {pts} widths {widths}")
@@ -1618,33 +1818,53 @@ class Router:
 
         def clean(pts):
             return all(self.octilinear(a, b) and math.dist(a, b) > 1e-6 for a, b in zip(pts, pts[1:]))
-        # a hop: down a layer and back up within hopMaxMm, where staying would do
+        def merge(layer, pts, widths):
+            segs = [(a, b, w) for a, b, w in zip(pts, pts[1:], widths) if a != b]
+            if not segs:
+                return [layer, pts[:1], []]
+            return [layer, [segs[0][0]] + [b for _, b, _ in segs], [w for _, _, w in segs]]
+
+        def foldsBack(before, path, after):
+            """Whether the link turns more than 90 degrees from the piece it continues from
+            (the end of `before`) or into the one it goes on to (the start of `after`)."""
+            hs = [self.heading(before[-2], before[-1])] if len(before) >= 2 else []
+            hs += [self.heading(a, b) for a, b in zip(path, path[1:]) if a != b]
+            hs += [self.heading(after[0], after[1])] if len(after) >= 2 else []
+            return any(self.sharp(h1, h2) for h1, h2 in zip(hs, hs[1:]))
+        # a hop: down a layer and back up within hopMaxMm, where staying would do. With an
+        # inner signal layer a short run can also join two other layers (In2.Cu to F.Cu by
+        # way of 0.9 mm of B.Cu, the lte-tracker v3 board's USB_DM_R): through vias join
+        # every layer, so the link goes on either end's own layer and one via does
         k = 0
         while k + 2 < len(tight):
             la, A, wa = tight[k]
             lm, Mp, wm = tight[k + 1]
             lc, C, wc = tight[k + 2]
             hop = sum(math.dist(a, b) for a, b in zip(Mp, Mp[1:]))
-            if la == lc and A and C and hop < self.k.hopMaxMm:
+            if A and C and hop < self.k.hopMaxMm:
                 P, Q = A[-1], C[0]
+                w = min(wa[-1] if wa else rule.width, wc[0] if wc else rule.width)
                 link = None
-                for corner in self.legs(P, Q):
-                    path = [P, Q] if corner is None else [P, corner, Q]
-                    w = min(wa[-1] if wa else rule.width, wc[0] if wc else rule.width)
-                    if P == Q or segsOk(la, path, [w] * (len(path) - 1)):
-                        link = (path, w)
+                for lyr in ((la,) if la == lc else (lc, la)):
+                    before = A if lyr == la else [P]
+                    after = C if lyr == lc else [Q]
+                    for corner in self.legs(P, Q):
+                        path = [P, Q] if corner is None else [P, corner, Q]
+                        if (P == Q or segsOk(lyr, path, [w] * (len(path) - 1))) \
+                                and not foldsBack(before, path, after):
+                            link = (lyr, path)
+                            break
+                    if link is not None:
                         break
                 if link is not None:
-                    path, w = link
-                    merged = A + path[1:] + C[1:]
-                    widths = list(wa) + [w] * (len(path) - 1) + list(wc)
-                    segs = [(a, b, w) for a, b, w in zip(merged, merged[1:], widths) if a != b]
-                    if segs:
-                        merged = [segs[0][0]] + [b for _, b, _ in segs]
-                        widths = [w for _, _, w in segs]
+                    lyr, path = link
+                    lw = [w] * (len(path) - 1)
+                    if la == lc:
+                        tight[k:k + 3] = [merge(la, A + path[1:] + C[1:], list(wa) + lw + list(wc))]
+                    elif lyr == lc:
+                        tight[k:k + 3] = [[la, A, wa], merge(lc, path + C[1:], lw + list(wc))]
                     else:
-                        merged, widths = merged[:1], []
-                    tight[k:k + 3] = [[la, merged, widths]]
+                        tight[k:k + 3] = [merge(la, A + path[1:], list(wa) + lw), [lc, C, wc]]
                     continue
             k += 1
         for k in range(len(tight) - 1):
@@ -2060,6 +2280,92 @@ class Router:
             self.restore(r)
         return False
 
+    def minVias(self, conn):
+        """The fewest vias a connection between two pads needs: none when a layer has both
+        (through-hole, or two SMD pads on one side), else one."""
+        a, b = conn.a, conn.b
+        return 0 if set(a.layers) & set(b.layers) else 1
+
+    def badness(self, rid, viaMm=None):
+        """How far a route is from the obvious one, in mm of track: each via beyond the
+        fewest its pads need priced as the via cleanup prices it (viaMm: the connection's
+        own via price, power's being higher), plus the length beyond the straight line
+        between its pads. (badness, vias, length)."""
+        r = self.routes[rid]
+        c = r.conn
+        items = [self.sp.items[i] for i in r.items]
+        length = sum(math.dist(*it.pts) for it in items if it.kind == "track")
+        nVia = sum(1 for it in items if it.kind == "via")
+        extra = max(0, nVia - self.minVias(c)) * (viaMm or self.k.viaMm) * self.k.viaCleanupMult
+        return extra + max(0.0, length - math.dist(c.a.center, c.b.center)), nVia, length
+
+    def recheck(self, layersOf, winPadsOf, viaMmOf, top=30, maxRoutes=6, only=None):
+        """Quality re-check on the finished board, worst routes first: a route with vias
+        beyond what its pads need, or far longer than the straight line, is ripped with the
+        taps that hang off it and searched again against everything else as it now stands:
+        first on its pads' own layer with no via (when one layer has both pads), then on
+        every layer with vias priced as the via cleanup prices them; its taps are then laid
+        again as usual. Kept only if everything is joined again and the group's badness
+        drops; otherwise all of it is put back as it was. Returns [(net, a, b, before,
+        after)] for the routes it changed, (vias, length) each. `only`: the route ids to look
+        at (default every route)."""
+        cands = []
+        for rid, r in self.routes.items():
+            if only is not None and rid not in only:
+                continue
+            c = r.conn
+            if c.kind not in ("sig", "pwr") or c.b is None or r.paired or not hasattr(c.b, "layers"):
+                continue
+            bad, nVia, length = self.badness(rid, viaMmOf(c))
+            if nVia > self.minVias(c) or length > 1.5 * math.dist(c.a.center, c.b.center) + 1.0:
+                cands.append((bad, rid))
+        changed = []
+        for bad, rid in sorted(cands, reverse=True)[:top]:
+            r = self.routes.get(rid)
+            if r is None:
+                continue
+            group = self.subtree([rid])
+            if len(group) > maxRoutes or any(self.routes[g].paired for g in group):
+                continue
+            c = r.conn
+            before = sum(self.badness(g, viaMmOf(self.routes[g].conn))[0] for g in group)
+            was = self.badness(rid)[1:]
+            old = [self.routes[g] for g in group]
+            for o in old:
+                o.oldItems = [self.sp.items[i] for i in o.items]
+            for g in group:
+                self.rip(g)
+            new, ok = [], True
+            for k, o in enumerate(old):
+                tries = [(layersOf(o.conn), viaMmOf(o.conn))]
+                if k == 0:
+                    common = [l for l in o.conn.a.layers if l in o.conn.b.layers and l in layersOf(o.conn)]
+                    tries = ([([common[0]], None)] if common else []) + \
+                        [(layersOf(o.conn), viaMmOf(o.conn) * self.k.viaCleanupMult)]
+                st, nr = "fail", None
+                for layers, vmm in tries:
+                    with self.unplanned([o.conn]):
+                        st, nr = self.route(o.conn, layers, winPadsOf(o.conn), viaMm=vmm)
+                    if st == "ok":
+                        break
+                if st != "ok" or (nr is None and not self.connected(o.conn)):
+                    ok = False
+                    break
+                if nr is not None:
+                    new.append(nr.rid)
+            if ok and all(self.connected(o.conn) for o in old):
+                after = sum(self.badness(g, viaMmOf(self.routes[g].conn))[0] for g in new)
+                if after < before - 0.3:
+                    nr = self.routes.get(c.rid)
+                    now = self.badness(c.rid)[1:] if nr is not None else (0, 0.0)
+                    changed.append((c.net, f"{c.a.ref}.{c.a.num}", f"{c.b.ref}.{c.b.num}", was, now))
+                    continue
+            for g in reversed(new):
+                self.rip(g)
+            for o in old:
+                self.restore(o)
+        return changed
+
     def nodesJoined(self, r):
         """Whether the nodes a (ripped) route joined are still in one component."""
         find = self.components(r.conn.net)
@@ -2349,7 +2655,10 @@ class Router:
 
     def stubToPad(self, r, via, layer, maxLen):
         """The route's tracks on `layer` from the via to a pad of its net, when they get
-        there in at most three pieces without branching and within maxLen mm."""
+        there in at most three pieces without branching and within maxLen mm. Pieces of the
+        route that go on inside that pad (the leg on to its centre) belong to the stub too:
+        moving the via without them would leave them behind as a spur in the pad. Returns
+        (pad, chain, end, inPad), inPad the number of those last pieces."""
         cur, chain, seen, length = via.pts[0], [], set(), 0.0
         for _ in range(3):
             ts = self.tracksAt(r, cur, layer, seen)
@@ -2364,7 +2673,20 @@ class Router:
             cur = t.pts[1] if math.dist(t.pts[0], cur) < 1e-4 else t.pts[0]
             pad = self.padUnder(r.conn.net, layer, cur)
             if pad is not None:
-                return pad, chain, cur
+                inPad = 0
+                for _ in range(3):
+                    more = self.tracksAt(r, cur, layer, seen)
+                    if len(more) != 1:
+                        break
+                    t = more[0]
+                    nxt = t.pts[1] if math.dist(t.pts[0], cur) < 1e-4 else t.pts[0]
+                    if self.padUnder(r.conn.net, layer, nxt) is not pad:
+                        break
+                    chain.append(t)
+                    seen.add(t.iid)
+                    inPad += 1
+                    cur = nxt
+                return pad, chain, cur, inPad
         return None
 
     def tidyVias(self, maxLen=3.0):
@@ -2386,10 +2708,13 @@ class Router:
                     st = self.stubToPad(r, via, layer, maxLen)
                     if st is None:
                         continue
-                    pad, chain, end = st
-                    if any(self.joinedByOthers(t, r) for t in chain):
-                        continue
+                    pad, chain, end, inPad = st
                     ctr = pad.center
+                    # the leg on to the pad's centre may meet other copper of the net there:
+                    # the moved stub ends on the centre too, so that joint stays
+                    if any(self.joinedByOthers(t, r, besides=ctr if k >= len(chain) - inPad else None)
+                           for k, t in enumerate(chain)):
+                        continue
                     v = via.pts[0]
                     if len(chain) == 1 and math.dist(end, ctr) < 1e-4 and self.octilinear(ctr, v):
                         continue
@@ -3549,11 +3874,18 @@ class Router:
                           for t in partner))
         return near >= 0.5 * n
 
-    def joinedByOthers(self, it, r):
-        """Whether copper of the same net that is not route r's touches track piece it."""
+    def joinedByOthers(self, it, r, besides=None):
+        """Whether copper of the same net that is not route r's touches track piece it
+        (`besides`: a point, a pad's centre; copper that touches the piece only there, within
+        two widths of it, does not count)."""
         own = set(r.items)
+        geom = it.geom
+        if besides is not None:
+            geom = geom.difference(Point(besides).buffer(2 * it.width))
+            if geom.is_empty:
+                return False
         return any(o.iid not in own and o.net == it.net and o.kind in ("track", "via")
-                   and o.geom.intersects(it.geom)
+                   and o.geom.intersects(geom)
                    for o in self.sp.query(it.layers, it.geom.bounds))
 
     def underBody(self, item, layer):
@@ -3705,6 +4037,9 @@ class Router:
                 skip.add((layer, X))
                 continue
             used = {legs[0][0], legs[1][0]} | {leg[2] for leg in legs if len(leg) == 4}
+            if self.tappedBetween(r, [r.items[i] for i in used], (P, Q)):
+                skip.add((layer, X))
+                continue
             done = False
             for f in (1.0, 0.75, 0.5, 0.35, 0.25):
                 d = dmax * f
@@ -3730,6 +4065,23 @@ class Router:
                 return True
             skip.add((layer, X))
         return None
+
+    def tappedBetween(self, r, iids, keep):
+        """Whether copper of r's net that is not r's own touches these tracks of r anywhere
+        but at the points in `keep` (a tap that ends on a leg a corner cut would move: on
+        the lte-tracker v3 board, seed 1, a +1V8 tap left dangling under a cut V)."""
+        mine = set(r.items)
+        nid = self.netId[r.conn.net]
+        for iid in iids:
+            it = self.sp.items[iid]
+            geom = it.geom.difference(unary_union([Point(p).buffer(it.width) for p in keep]))
+            if geom.is_empty:
+                continue
+            for o in self.sp.query(it.layers, it.geom.bounds):
+                if o.net == nid and o.iid not in mine and o.kind in ("track", "via") \
+                        and o.geom.intersects(geom):
+                    return True
+        return False
 
     def freeJoint(self, r, layer, p):
         """A bend of route r that is not on a pad or via and where no other copper of its
