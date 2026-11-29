@@ -402,9 +402,10 @@ class Router:
                                sig.viaDrill, base.cls)
             pads = [p for p in (conn.a, conn.b) if p is not None]
             if base.narrow < base.width and pads and not conn.thin:
-                # a power track necks to land on a pad narrower than itself, but not below
-                # that pad's own width (a 0.30 mm pin is left on 0.30, not on signal width)
-                # where that fits; route() tries signal width (conn.thin) when it does not
+                # a track (power, or a signal wider than a fine-pitch pin) necks to land on a
+                # pad narrower than itself, but not below that pad's own width (a 0.30 mm pin
+                # is left on 0.30) where that fits; route() tries the full neck (conn.thin)
+                # when it does not
                 narrow = min(base.width, max(base.narrow, min(padMinDim(p) for p in pads)))
                 return NetRule(base.width, narrow, base.clearance, base.viaDia, base.viaDrill, base.cls)
             return base
