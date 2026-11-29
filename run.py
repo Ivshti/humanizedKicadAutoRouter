@@ -24,10 +24,10 @@ import pcbnew
 import shapely
 from shapely.geometry import LineString, Point
 
-from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, PHYSICAL,
+from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, PHYSICAL, Keepout,
                         boardPlanes, existingCopper, fillZones, innerPlaneFills, loadModel,
-                        planeLayersOf, polySetToShapely, readCourtyardClearances, readLayerNets,
-                        readSkewRules, ripCopper)
+                        planeLayersOf, polySetToShapely, readAreaTrackRules, readCourtyardClearances,
+                        readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
 from emit import addPlanes, runDrc, writeItem, writeRoutes
 from corridors import Corridors, splitBundles
 from flowcheck import squeezes
@@ -1056,6 +1056,23 @@ def runPortfolio(args, src, name, log):
     return True
 
 
+def applyAreaRules(model, druPath, log):
+    """Rule areas the design rules close to tracks (all but some net classes or nets) become
+    track keep-outs those nets alone may cross (an antenna's clearance, open to its feed)."""
+    for areas, classes, nets, lname in readAreaTrackRules(druPath):
+        exempt = frozenset(n for n in model.nets if model.netClass.get(n) in classes or n in nets)
+        layer = LAYER_BY_NAME.get(lname) if lname else None
+        hit = [ko for ko in model.keepouts if ko.name in areas]
+        for ko in hit:
+            layers = [l for l in ko.layers if layer is None or l == layer]
+            if layers:
+                model.keepouts.append(Keepout(ko.poly, layers, True, False, False, ko.name, exempt))
+        missing = sorted(set(areas) - {ko.name for ko in hit})
+        log(f"design rules: no tracks in {', '.join(sorted(set(areas)))}"
+            + (f" except {', '.join(sorted(exempt))}" if exempt else "")
+            + (f" (no rule area named {', '.join(missing)})" if missing else ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("board")
@@ -1131,6 +1148,7 @@ def main():
     model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else {}
     # an inner layer with a zone of the board's own is a plane; without any, the default stack
     model.planeLayers = planeLayersOf(boardZones) if boardZones else None
+    applyAreaRules(model, os.path.join(srcDir, name + ".kicad_dru"), log)
     log(f"model: {len(model.pads)} pads, {len(model.nets)} nets, {len(model.keepouts)} keepouts, "
         f"{model.copperLayers} copper layers, {len(model.copper)} pieces of copper text or graphics")
     if model.outlineGuessed:
@@ -1147,6 +1165,11 @@ def main():
         cur = getattr(knobs, key)
         setattr(knobs, key, (value.lower() in ("1", "true", "yes")) if isinstance(cur, bool) else type(cur)(value))
         log(f"knob {key} = {getattr(knobs, key)}")
+    floor, limited = readViaPadClearance(os.path.join(srcDir, name + ".kicad_dru"))
+    if floor > knobs.viaPadFloorMm:
+        knobs.viaPadFloorMm = floor
+        log(f"design rules: vias keep {floor:g} mm from every pad"
+            + (" (a rule for some parts only, applied to all)" if limited else ""))
     if knobs.gndRepair not in ("report", "join"):
         raise SystemExit(f"gndRepair must be 'report' or 'join', not {knobs.gndRepair!r}")
     knobs.seed = args.seed or knobs.seed

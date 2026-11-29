@@ -64,6 +64,8 @@ class Knobs:
                                  # net's too (a via crowding a pad, or in it, reads as a defect:
                                  # the Ambire signer's owner, 2026-10-25); GND fanouts use
                                  # fanoutViaGapMm
+    viaPadFloorMm: float = 0.0   # the design rules' via-to-pad physical clearance: every via,
+                                 # in a ball grid too, its own net's pads included
     hopMaxMm: float = 6.0        # a route that drops a layer and comes straight back within
                                  # this much is laid on its own layer when that fits (was 1 mm)
     fanoutInsideMult: float = 3.0  # a fanout pays this much more where its via does not belong:
@@ -432,9 +434,11 @@ class Router:
             it = Item(0, nid, "copper", tuple(layers), shape, self.sp.defaultClearance,
                       tag="drawing")
             sp.add(it)   # not a node of its net's connectivity: routes do not land on it
+        self.netTrackKeeps = []   # (layer, win, mask, exempt net ids): keep-outs some nets may cross
         for ko in self.m.keepouts:
+            exempt = frozenset(self.netId[n] for n in ko.exempt if n in self.netId)
             it = Item(0, HARD, "keepout", tuple(ko.layers), ko.poly, 0.0,
-                      noTracks=ko.noTracks, noVias=ko.noVias)
+                      noTracks=ko.noTracks, noVias=ko.noVias, exempt=exempt)
             # keepouts are not copper: index them for exact checks but keep them off occ
             it.iid = sp.nextId
             sp.nextId += 1
@@ -444,7 +448,10 @@ class Router:
                 win, mask = sp.rasterMask(ko.poly, 0.25 + self.k.margin)
                 i0, j0, i1, j1 = win
                 for l in ko.layers:
-                    sp.trackKeep[l, i0:i1, j0:j1] |= mask
+                    if exempt:
+                        self.netTrackKeeps.append((l, win, mask, exempt))
+                    else:
+                        sp.trackKeep[l, i0:i1, j0:j1] |= mask
             if ko.noVias:
                 win, mask = sp.rasterMask(ko.poly, 0.45 + self.k.margin)
                 i0, j0, i1, j1 = win
@@ -753,10 +760,11 @@ class Router:
                 body = u8(self.bodyKeepFor(conn, l, win))
                 ownBody = self.bodyKeep[l, i0:i1, j0:j1] & ~body & ~escape.astype(bool)
             thermal = None if plane else self.boardRaster(self.thermalCost, np.float32)[l, i0:i1, j0:j1]
+            keep = self.trackKeepFor(nid, l, win)
             # everything a cell's cost is made of, in one pass (see layerCost in astar.c)
             self.kernel.layerCost(
                 h, w, dAll.ctypes.data, ptr(dFix), rW, rN, ptr(neck),
-                self.boardRaster(sp.trackKeep, bool)[l, i0:i1, j0:j1].ctypes.data, sp.W, ptr(frontNear),
+                keep.ctypes.data, keep.strides[0], ptr(frontNear),
                 ptr(body), w, escape.ctypes.data, ptr(thermal), sp.W, int(hard), ptr(nearPad),
                 mult, self.boardRaster(self.hist, np.float32)[l, i0:i1, j0:j1].ctypes.data, sp.W,
                 ptr(hug[0][li]) if hug is not None else None, ptr(hug[1][li]) if hug is not None else None,
@@ -797,9 +805,7 @@ class Router:
         # one cell of raster slack: a pad corner can rasterise one cell short
         padGap = rv + 0.03 + g * math.sqrt(2) + extraMargin
         viaok &= sp.maskDist(sp.smdPad, win, pred=lambda a: sp.ownedBy(a, nets), need=padGap) >= padGap
-        if k.viaPadGapMm > 0:
-            # not in a ball grid: a fanout via between balls is how a BGA is escaped
-            viaok &= (self.padEdgeDist[i0:i1, j0:j1] >= rv + k.viaPadGapMm + g) | self.gridArea()[i0:i1, j0:j1]
+        viaok &= self.viaPadOkIn(win, rv)
         viaok &= self.holeDist[i0:i1, j0:j1] >= rule.viaDrill / 2 + self.m.minHoleToHole + m
         viaGap = rule.viaDrill + self.m.minHoleToHole + m
         viaok &= sp.maskDist(sp.viaAt, win, pred=lambda a: sp.ownedBy(a, nets), need=viaGap) >= viaGap
@@ -856,7 +862,7 @@ class Router:
         # they are; anything else must still clear the full rule
         d = dFix if negotiate else dAll
         ok |= jump & (d >= rule.width / 2 + rule.clearance - g)
-        ok &= ~sp.trackKeep[l, i0:i1, j0:j1]
+        ok &= ~self.trackKeepFor(nid, l, win)
         front = np.zeros((h, w), bool)
         for fl, cells in self.frontsIn(win):
             if fl == l:
@@ -909,6 +915,20 @@ class Router:
             if c1 > c0 and d1 > d0:
                 near[c0 - i0:c1 - i0, d0 - j0:d1 - j0] |= am[c0 - aw[0]:c1 - aw[0], d0 - aw[1]:d1 - aw[1]]
         cost[near & (cost > 0)] *= self.k.nudgeHug
+
+    def trackKeepFor(self, nid, l, win):
+        """Cells of win on layer l that nid's tracks keep out of: the board's track
+        keep-outs, plus the rule areas the design rules close to every net but a few."""
+        i0, j0, i1, j1 = win
+        keep = self.sp.trackKeep[l, i0:i1, j0:j1]
+        extra = [(w, m) for kl, w, m, ex in self.netTrackKeeps if kl == l and nid not in ex
+                 and w[0] < i1 and w[2] > i0 and w[1] < j1 and w[3] > j0]
+        if not extra:
+            return keep
+        keep = keep.copy()
+        for w, m in extra:
+            self.blit(keep, win, w, m)
+        return keep
 
     def bodyKeepFor(self, conn, l, win):
         """Cells of win on layer l under a module or antenna body that conn's tracks stay
@@ -1096,7 +1116,7 @@ class Router:
         if tvia is not None and conn.kind == "gnd":
             # a fanout via keeps fanoutViaGapMm of bare board to every pad, its own too,
             # and lands on the side away from the rest of its part
-            gap = conn.viaGapMm if conn.viaGapMm >= 0 else k.fanoutViaGapMm
+            gap = max(conn.viaGapMm if conn.viaGapMm >= 0 else k.fanoutViaGapMm, k.viaPadFloorMm)
             tvia &= self.padEdgeDist[i0:i1, j0:j1] >= rule.viaDia / 2 + gap + k.grid
             avoid = self.fanoutAvoid(conn.a, win)
             if avoid is not None:
@@ -1572,7 +1592,7 @@ class Router:
             seq = pts0 if end == -1 else pts0[::-1]
             moved = self.slideOnto(conn, lyr0, seq, owner, rule)
             q = moved[-1]
-            if q == seq[-1] or self.check(self.viaItem(conn.net, q, rule, 0)):
+            if q == seq[-1] or not self.viaPadOk(q, rule.viaDia / 2) or self.check(self.viaItem(conn.net, q, rule, 0)):
                 continue
             runs[k] = (lyr0, moved if end == -1 else moved[::-1], w0)
             runs[end] = (lyr, [q], w1)
@@ -1811,7 +1831,7 @@ class Router:
         rv = rule.viaDia / 2
 
         def viaOk(x):
-            return not self.check(self.viaItem(conn.net, x, rule, 0))
+            return self.viaPadOk(x, rv) and not self.check(self.viaItem(conn.net, x, rule, 0))
 
         def segsOk(layer, pts, widths):
             return all(a == b or self.segOk(conn, layer, a, b, w, rule) for a, b, w in zip(pts, pts[1:], widths))
@@ -2757,7 +2777,7 @@ class Router:
                         for d in dists:
                             nv = (ctr[0] + h[0] / hl * d, ctr[1] + h[1] / hl * d)
                             if math.dist(nv, v) < 1e-4 or (c.kind == "pwr" and self.besideInput(
-                                    self.netId[c.net], nv, rule.viaDia)):
+                                    self.netId[c.net], nv, rule.viaDia)) or not self.viaPadOk(nv, rule.viaDia / 2):
                                 continue
                             new = [self.viaItem(c.net, nv, rule, rid),
                                    self.trackItem(c.net, layer, ctr, nv, chain[0].width, rule.clearance, rid)]
@@ -3023,6 +3043,28 @@ class Router:
         """The courtyards of the board's ball grids."""
         return [fp.courtyard for ref, fp in self.m.footprints.items()
                 if fp.courtyard is not None and self.gridArray(ref) is not None]
+
+    def viaPadOkIn(self, win, rv):
+        """Cells of win where a via of radius rv keeps its gap to every pad edge, its own
+        net's too: viaPadGapMm outside a ball grid (a fanout via between balls is how a BGA
+        is escaped), and the design rules' viaPadFloorMm everywhere."""
+        i0, j0, i1, j1 = win
+        k = self.k
+        d = self.padEdgeDist[i0:i1, j0:j1] - rv - k.grid
+        ok = d >= k.viaPadFloorMm
+        if k.viaPadGapMm > k.viaPadFloorMm:
+            ok &= (d >= k.viaPadGapMm) | self.gridArea()[i0:i1, j0:j1]
+        return ok
+
+    def viaPadOk(self, p, rv, floorOnly=False):
+        """viaPadOkIn for one via centre (floorOnly: the design rules' floor alone, for a
+        via meant to sit in its pad)."""
+        i, j = self.sp.toCell(*p)
+        if not (0 <= i < self.sp.H and 0 <= j < self.sp.W):
+            return False
+        if floorOnly:
+            return self.padEdgeDist[i, j] - rv - self.k.grid >= self.k.viaPadFloorMm or self.k.viaPadFloorMm <= 0
+        return bool(self.viaPadOkIn((i, j, i + 1, j + 1), rv)[0, 0])
 
     def gridArea(self):
         """Board raster: inside the courtyard of a ball grid."""
@@ -4240,7 +4282,7 @@ class Router:
         m = k.margin
         ok = sp.foreignDist(nid, None, win, reach=0) >= rv + max(rule.clearance, 0.25) + m
         ok &= ~sp.viaKeep & ~self.ruleAreas
-        ok &= self.padEdgeDist >= rv + (k.stitchPadGapMm if padGap is None else padGap) + sp.g
+        ok &= self.padEdgeDist >= rv + max(k.stitchPadGapMm if padGap is None else padGap, k.viaPadFloorMm) + sp.g
         ok &= self.holeDist >= rule.viaDrill / 2 + self.m.minHoleToHole + m
         ok &= sp.maskDist(sp.viaAt, win, reach=0, pred=lambda a: a != 0) >= rule.viaDrill + 0.6
         return ok
@@ -4310,7 +4352,7 @@ class Router:
                 continue
             rid = self.nextRid
             via = self.viaItem(net, pt, rule, rid)
-            if self.check(via, ignore=own):
+            if not self.viaPadOk(pt, rule.viaDia / 2, floorOnly=True) or self.check(via, ignore=own):
                 continue
             self.nextRid += 1
             self.sp.add(via)

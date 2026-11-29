@@ -115,6 +115,8 @@ class Keepout:
     noTracks: bool
     noVias: bool
     noFill: bool
+    name: str = ""
+    exempt: frozenset = frozenset()   # nets the track keep-out lets through (design rules)
 
 
 @dataclass
@@ -315,7 +317,7 @@ def zoneToKeepout(z):
     if poly is None or not layers:
         return None
     return Keepout(poly, layers, z.GetDoNotAllowTracks(), z.GetDoNotAllowVias(),
-                   z.GetDoNotAllowZoneFills())
+                   z.GetDoNotAllowZoneFills(), z.GetZoneName())
 
 
 def ripCopper(board, keep=(), keepTracks=()):
@@ -457,3 +459,68 @@ def readCourtyardClearances(druPath):
         for ref in re.findall(r"(?:inside|intersects)Courtyard\('([^']+)'\)", rule):
             out[ref] = mm
     return out
+
+
+AREA_TERM = re.compile(r"A\.(?:intersectsArea|enclosedByArea|insideArea)\('([^']+)'\)")
+
+
+def readAreaTrackRules(druPath):
+    """Rule areas a .kicad_dru closes to tracks: [(area names, exempt classes, exempt nets,
+    layer name or None)] from rules of the form (condition "A.Type == 'Track' && A.NetClass
+    != 'RF' && (A.intersectsArea('X') || A.intersectsArea('Y'))") (constraint disallow
+    track). The NetClass/NetName terms are optional. Rules of any other form are left to
+    KiCad's DRC."""
+    if not os.path.exists(druPath):
+        return []
+    with open(druPath) as f:
+        text = f.read()
+    out = []
+    for rule in re.split(r"\(rule\s", text)[1:]:
+        cond = re.search(r'\(condition\s+"([^"]*)"\)', rule)
+        if not cond or not re.search(r"\(constraint\s+disallow\s+track\)", rule):
+            continue
+        layer = re.search(r'\(layer\s+"([^"]+)"\)', rule)
+        areas, classes, nets, ok = [], set(), set(), True
+        for term in (t.strip() for t in cond.group(1).split("&&")):
+            inner = term[1:-1] if term.startswith("(") and term.endswith(")") else term
+            alts = [a.strip() for a in inner.split("||")]
+            if all(AREA_TERM.fullmatch(a) for a in alts):
+                areas += [AREA_TERM.fullmatch(a).group(1) for a in alts]
+            elif term == "A.Type == 'Track'":
+                pass
+            elif m := re.fullmatch(r"A\.NetClass\s*!=\s*'([^']+)'", term):
+                classes.add(m.group(1))
+            elif m := re.fullmatch(r"A\.NetName\s*!=\s*'([^']+)'", term):
+                nets.add(m.group(1))
+            else:
+                ok = False
+        if ok and areas:
+            out.append((areas, classes, nets, layer.group(1) if layer else None))
+    return out
+
+
+def readViaPadClearance(druPath):
+    """The largest via-to-pad physical clearance a .kicad_dru sets: (mm, whether some rule
+    limits it to part of the board), from rules whose condition pairs A.Type == 'Via' with
+    B.Type == 'Pad' (either way round) and that carry (constraint physical_clearance (min X)).
+    A rule limited to some parts is applied to every via: the stricter reading."""
+    if not os.path.exists(druPath):
+        return 0.0, False
+    with open(druPath) as f:
+        text = f.read()
+    best, limited = 0.0, False
+    for rule in re.split(r"\(rule\s", text)[1:]:
+        m = re.search(r"\(constraint\s+physical_clearance\s+\(min\s+([\d.]+)\s*(mm|mil)?\)", rule)
+        cond = re.search(r'\(condition\s+"([^"]*)"\)', rule)
+        if not m or not cond:
+            continue
+        c = cond.group(1)
+        pair = (re.search(r"A\.Type\s*==\s*'Via'", c) and re.search(r"B\.Type\s*==\s*'Pad'", c)) or \
+               (re.search(r"A\.Type\s*==\s*'Pad'", c) and re.search(r"B\.Type\s*==\s*'Via'", c))
+        if not pair:
+            continue
+        mm = float(m.group(1)) * (0.0254 if m.group(2) == "mil" else 1.0)
+        rest = re.sub(r"[AB]\.Type\s*==\s*'(?:Via|Pad)'|&&|\(|\)|\s", "", c)
+        if mm > best:
+            best, limited = mm, bool(rest)
+    return best, limited

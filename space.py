@@ -32,6 +32,7 @@ class Item:
     smd: bool = False
     noTracks: bool = False
     noVias: bool = False
+    exempt: frozenset = frozenset()   # keepout: nets whose tracks may cross it
     route: int = 0        # owning route id (tracks and vias)
     stamped: list = field(default_factory=list)
 
@@ -325,7 +326,11 @@ class Space:
                     bad.append(other)
                     continue
             if other.kind == "keepout":
-                if (other.noVias if isVia else other.noTracks) and geom.intersects(other.geom):
+                if isVia or net not in other.exempt:
+                    hit = other.noVias if isVia else other.noTracks
+                else:
+                    hit = False
+                if hit and geom.intersects(other.geom):
                     bad.append(other)
                 continue
             if other.net == net and net != HARD:

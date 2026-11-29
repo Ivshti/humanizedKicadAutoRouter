@@ -98,6 +98,9 @@ class Corridors:
         cap = np.zeros((self.K, self.TH, self.TW), np.float32)
         for li, l in enumerate(self.layers):
             blocked = (sp.occ[l] != 0) | r.bodyKeep[l] | sp.trackKeep[l]
+            for kl, (i0, j0, i1, j1), mask, _ in r.netTrackKeeps:   # closed to all but a few nets
+                if kl == l:
+                    blocked[i0:i1, j0:j1] |= mask
             free = edt(blocked) * sp.g >= need
             cap[li] = self.pool(free) * self.T / pitch
         self.axisUse = np.zeros((self.K, self.TH, self.TW, 4), np.float32)
