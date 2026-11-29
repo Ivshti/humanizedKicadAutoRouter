@@ -44,7 +44,8 @@ Boards of your own go in `boards/local.json` (not committed), e.g.
 ```
 
 `rip` removes the board's tracks, vias and outer zones first (inner planes stay), to route
-a finished board again from scratch.
+a finished board again from scratch. `args` adds `run.py` options for that board, e.g.
+`"--keep-copper"` for a board whose fanout vias are the designer's and stay.
 
 ## Other routers
 

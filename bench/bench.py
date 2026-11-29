@@ -5,6 +5,7 @@
                            [--args "--portfolio 2"] [--other NAME='CMD {in} {out}'] [--mem-mb 8192]
 
 BOARDS.json: [{"name", "pcbench": "<PCBench dir>"} | {"name", "src": "path.kicad_pcb", "rip": true}]
+(a board may add "args": run.py options for that board, e.g. "--keep-copper")
 (bench/boards/*.json; bench/fetch_pcbench.sh fetches the PCBench boards). Every board is resaved
 once by KiCad's pcbnew (--rip: tracks, vias and outer zones removed) so each router gets the
 same input. --ref benches a frozen export of that commit instead of this checkout. --other
@@ -168,6 +169,8 @@ def main():
             routed = d / ("input.kicad_pcb" if name == "hr" else "out.kicad_pcb")
             full = cmd.format(**{"in": shlex.quote(str(inp)), "out": shlex.quote(str(routed)),
                                  "dir": shlex.quote(str(d))})
+            if name == "hr" and b.get("args"):
+                full += " " + b["args"]
             print(f"[{time.strftime('%H:%M:%S')}] {b['name']} / {name} ...", flush=True)
             rc, wall, peak, killed = runJob(full, d / "log.txt", a.minutes * 60 * 3 + 600, a.mem_mb)
             res = dict(board=b["name"], router=name, commit=commit if name == "hr" else None,
