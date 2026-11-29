@@ -63,7 +63,7 @@ static int64_t bucketBytes = 0;   // memory held by bucket arrays
 static Heap heap = {0};
 #define MAX_BUCKETS ((int64_t)1 << 22)  // f past this shares the last bucket (still in order)
 #define BUCKETS_PER_UNIT 8.0f  // measured: 8 per unit of f is ~20 % faster than 1; 128 is slower
-#define KEEP_BUCKET_BYTES ((int64_t)256 << 20)
+#define KEEP_BUCKET_BYTES ((int64_t)64 << 20)
 
 // Empties the open list; its arrays are kept for the next search unless they have grown large.
 static void openReset(void) {
@@ -100,7 +100,7 @@ static void openPush(float f, int32_t n) {
   }
   Bucket *b = buckets + i;
   if (b->len == b->cap) {
-    int32_t cap = b->cap ? b->cap * 2 : 64;
+    int32_t cap = b->cap ? b->cap * 2 : 16;
     b->a = (HeapItem *)realloc(b->a, (size_t)cap * sizeof(HeapItem));
     bucketBytes += (int64_t)(cap - b->cap) * (int64_t)sizeof(HeapItem);
     b->cap = cap;
