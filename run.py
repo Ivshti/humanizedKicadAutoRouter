@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -606,6 +606,32 @@ def acrossAntennas(router, conns, unrouted, detour=1.8):
             continue
         out.append(f"placement: {c.net} {c.a.ref}.{c.a.num} -> {c.b.ref}.{c.b.num} crosses the antenna "
                    f"{', '.join(hit)} (no via under it, no track on its side): {how}")
+    return out
+
+
+def pinOrderCrossings(router, conns, near=1.6):
+    """Placement notes: two signals that leave neighbouring pins of one part and land on
+    neighbouring pins of another in the opposite order, so their routes must cross (a via
+    pair, or one looping round the other). Swapping the two pins at either end, where
+    they are interchangeable (GPIOs, a buffer's channels), removes the crossing."""
+    two = [c for c in conns if c.kind == "sig" and c.b is not None and c.pairMate is None
+           and len(router.m.nets.get(c.net, ())) == 2]
+    by = defaultdict(list)
+    for c in two:
+        a, b = sorted((c.a, c.b), key=lambda p: (p.ref, p.num))
+        by[(a.ref, b.ref)].append((c, a, b))
+    out = []
+    for (ra, rb), cs in sorted(by.items()):
+        if ra == rb or router.gridArray(ra) is not None or router.gridArray(rb) is not None:
+            continue   # a ball grid escapes in two dimensions: a straight line says nothing
+        for i, (c1, a1, b1) in enumerate(cs):
+            for c2, a2, b2 in cs[i + 1:]:
+                if math.dist(a1.center, a2.center) > near or math.dist(b1.center, b2.center) > near:
+                    continue
+                if LineString([a1.center, b1.center]).crosses(LineString([a2.center, b2.center])):
+                    out.append(f"placement: {c1.net} and {c2.net} leave {ra} pins {a1.num}/{a2.num} in the opposite "
+                               f"order to {rb} pins {b1.num}/{b2.num}: their routes must cross; swapping either "
+                               f"pair of pins, where they are interchangeable, removes it")
     return out
 
 
@@ -1276,6 +1302,11 @@ def main():
             router.flowFloor[f["net"]] = max(router.flowFloor.get(f["net"], 0.0), float(f["minWidthMm"]))
     conns, block, bundles = plan(model, router, log, flows)
     router.allConns = conns
+    crossings = pinOrderCrossings(router, conns)
+    for line in crossings[:10]:
+        log(line)
+    if len(crossings) > 10:
+        log(f"placement: {len(crossings) - 10} more pin-order crossings")
     if router.groundPoured:
         for c in conns:
             c.soft = c.net == "GND"
