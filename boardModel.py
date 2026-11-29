@@ -148,6 +148,8 @@ class Model:
                                  # a track: text, logos and shapes drawn on a copper layer
     outlineGuessed: bool = False  # no closed board outline: a box around the parts stands in
     edgeShapes: list = field(default_factory=list)  # with a guessed outline: the Edge.Cuts shapes there are
+    layerZ: dict = field(default_factory=dict)   # layer index -> depth of its copper's middle, mm
+    viaHeight: bool = False      # KiCad counts a via's barrel in a net's length (use_height_for_length_calcs)
 
 
 def polySetToShapely(sps, scale=NM):
@@ -263,9 +265,44 @@ def loadModel(board, proPath):
     model.copperLayers = board.GetCopperLayerCount()
     model.copper = copperDrawings(board)
     model.outlineGuessed = outlineGuessed
+    ds = board.GetDesignSettings()
+    model.viaHeight = bool(ds.m_UseHeightForLengthCalcs)
+    model.layerZ = layerDepths(board.GetFileName(), board.GetCopperLayerCount(), ds.GetBoardThickness() / NM)
     if outlineGuessed:
         model.edgeShapes = edgeDrawings(board)
     return model
+
+
+def layerDepths(path, nCopper, thickness):
+    """{layer index: depth of the middle of its copper, mm} from the board file's stackup;
+    without one, KiCad's default: 35 um copper and the dielectric spread evenly between."""
+    items = []
+    text = ""
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    m = re.search(r"\(stackup\b", text)
+    if m:
+        # each (layer "NAME" ... (thickness T) ...) of the stackup, in order (to its copper_finish)
+        end = text.find("(copper_finish", m.end())
+        block = text[m.end():end if end > 0 else len(text)]
+        for lm in re.finditer(r'\(layer\s+"([^"]+)"([^()]*(?:\([^()]*\)[^()]*)*)\)', block):
+            th = re.search(r"\(thickness\s+([\d.]+)", lm.group(2))
+            items.append((lm.group(1), float(th.group(1)) if th else 0.0))
+    if not any(n in LAYER_BY_NAME for n, _ in items):
+        t = 0.035
+        d = (thickness - nCopper * t) / max(nCopper - 1, 1)
+        items = []
+        for k, l in enumerate(PHYSICAL):
+            items.append((LAYER_NAMES[l], t))
+            if k < len(PHYSICAL) - 1:
+                items.append(("dielectric", d))
+    out, z = {}, 0.0
+    for name, th in items:
+        if name in LAYER_BY_NAME:
+            out[LAYER_BY_NAME[name]] = z + th / 2
+        z += th
+    return out
 
 
 def edgeDrawings(board):

@@ -3773,9 +3773,29 @@ class Router:
 
     # ---- length matching ----------------------------------------------------------------
     def netLength(self, net):
+        """A net's track length, plus each via's barrel between the layers it joins when
+        the board counts via height (as KiCad's skew check then does)."""
         nid = self.netId[net]
-        return sum(math.dist(*self.sp.items[i].pts) for i in self.netItems.get(nid, ())
-                   if self.sp.items[i].kind == "track")
+        items = [self.sp.items[i] for i in self.netItems.get(nid, ())]
+        total = sum(math.dist(*it.pts) for it in items if it.kind == "track")
+        if self.m.viaHeight and self.m.layerZ:
+            total += sum(self.viaBarrel(nid, it) for it in items if it.kind == "via")
+        return total
+
+    def viaBarrel(self, nid, via):
+        """Height of a via between the outermost layers on which its net's copper meets
+        it (tracks ending on it, pads around it)."""
+        p = via.pts[0]
+        touch = set()
+        for it in self.sp.query(self.allLayers, (p[0] - 1e-3, p[1] - 1e-3, p[0] + 1e-3, p[1] + 1e-3)):
+            if it.net != nid or it is via:
+                continue
+            if it.kind == "track" and any(math.dist(q, p) < 1e-3 for q in it.pts):
+                touch.update(it.layers)
+            elif it.kind == "pad" and it.geom.buffer(1e-3).contains(Point(p)):
+                touch.update(it.layers)
+        zs = [self.m.layerZ[l] for l in touch if l in self.m.layerZ]
+        return max(zs) - min(zs) if len(zs) >= 2 else 0.0
 
     @staticmethod
     def serpentine(p, q, w, side, extra, amax, pitch, amin=None, atEnd=False):
