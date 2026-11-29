@@ -51,9 +51,15 @@ def writeRoutes(board, router):
 
 
 def addPlanes(board, outline, planes, removeIslands=True):
-    """planes: [(layerIndex, netName, thermal)] covering the whole board outline."""
+    """planes: [(layerIndex, netName, thermal)] covering the whole board outline. A pour
+    on an outer layer keeps clear of other nets' pads by at least the widest solder mask
+    opening round them on that side, so no opening bares it (a mask bridge)."""
     nets = board.GetNetsByName()
     added = []
+    masks = {}
+    for kl, mk in ((pcbnew.F_Cu, pcbnew.F_Mask), (pcbnew.B_Cu, pcbnew.B_Mask)):
+        masks[kl] = max((pd.GetSolderMaskExpansion(mk) / NM for pd in board.GetPads() if pd.IsOnLayer(kl)),
+                        default=0.0)
     for layer, net, thermal in planes:
         z = pcbnew.ZONE(board)
         added.append(z)
@@ -63,7 +69,7 @@ def addPlanes(board, outline, planes, removeIslands=True):
         o.NewOutline()
         for x, y in list(outline.exterior.coords)[:-1]:
             o.Append(int(round(x * NM)), int(round(y * NM)))
-        z.SetLocalClearance(int(0.25 * NM))
+        z.SetLocalClearance(int(round(max(0.25, masks.get(KICAD_LAYERS[layer], 0.0) + 0.01) * NM)))
         z.SetMinThickness(int(0.2 * NM))
         z.SetThermalReliefGap(int(0.25 * NM))
         z.SetThermalReliefSpokeWidth(int(0.4 * NM))
