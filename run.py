@@ -21,7 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
 import pcbnew
-from shapely.geometry import Point
+import shapely
+from shapely.geometry import LineString, Point
 
 from boardModel import (B, F, IN1, IN2, boardPlanes, existingCopper, fillZones, innerLayers, innerPlaneFills,
                         loadModel, polySetToShapely, readCourtyardClearances, readSkewRules, ripCopper)
@@ -441,6 +442,65 @@ def fixStarvedThermals(board, drc):
                     pad.SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
                     n += 1
     return n
+
+
+def floatingGround(board, keep=frozenset(), net="GND"):
+    """With no inner ground plane, a stitching via joins a top and a bottom piece of pour
+    and nothing else: a group of pour pieces, vias and tracks that reaches no pad of the
+    net floats, and KiCad lists it unconnected. Returns that copper (vias and tracks not in
+    `keep`, the designer's)."""
+    NMM = 1e6
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+    outer = {pcbnew.F_Cu: F, pcbnew.B_Cu: B}
+    pieces = []   # (key, layer, shape)
+    for z in board.Zones():
+        if z.GetIsRuleArea() or z.GetNetname() != net:
+            continue
+        for kl, l in outer.items():
+            if z.IsOnLayer(kl):
+                fill = polySetToShapely(z.GetFilledPolysList(kl))
+                for k, g in enumerate(getattr(fill, "geoms", [fill]) if fill is not None else []):
+                    pieces.append((("zone", z.m_Uuid.AsString(), l, k), l, g))
+    copper = []   # (key, layers, shape, item)
+    for t in board.GetTracks():
+        if t.GetNetname() != net:
+            continue
+        if t.GetClass() == "PCB_VIA":
+            g = Point(t.GetPosition().x / NMM, t.GetPosition().y / NMM).buffer(t.GetWidth(pcbnew.F_Cu) / NMM / 2)
+            copper.append((("item", t.m_Uuid.AsString()), (F, B), g, t))
+        elif t.GetLayer() in outer:
+            a, b = t.GetStart(), t.GetEnd()
+            g = LineString([(a.x / NMM, a.y / NMM), (b.x / NMM, b.y / NMM)]).buffer(t.GetWidth() / NMM / 2)
+            copper.append((("item", t.m_Uuid.AsString()), (outer[t.GetLayer()],), g, t))
+    pads = []
+    for fp in board.GetFootprints():
+        for pad in fp.Pads():
+            if pad.GetNetname() != net:
+                continue
+            for kl, l in outer.items():
+                if pad.IsOnLayer(kl):
+                    g = polySetToShapely(pad.GetEffectivePolygon(kl, pcbnew.ERROR_INSIDE))
+                    if g is not None:
+                        pads.append((("pad", fp.GetReference(), pad.GetNumber(), l), l, g))
+    shapes = [(key, (l,), g) for key, l, g in pieces + pads] + [(key, ls, g) for key, ls, g, _ in copper]
+    tree = shapely.STRtree([g for _, _, g in shapes])
+    for i, (ka, la, ga) in enumerate(shapes):
+        for j in tree.query(ga, predicate="intersects"):
+            kb, lb, _ = shapes[j]
+            if j != i and set(la) & set(lb):
+                union(ka, kb)
+    grounded = {find(key) for key, _, _ in pads}
+    return [t for key, _, _, t in copper if find(key) not in grounded and t.m_Uuid.AsString() not in keep]
 
 
 def stitchPours(board, router, conns, net="GND"):
@@ -1044,6 +1104,28 @@ def main():
         board.Save(outBoard)
         log(f"thermals: {solid} GND pads switched to solid pour connection")
         drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
+    if "GND" in router.planeNets and not innerGnd and "GND" not in model.planes:
+        # no inner ground plane: pour pieces that stitching joined only to each other float
+        floating = floatingGround(board, keep=keepTracks)
+        if floating:
+            before = len(drc["unconnected_items"])
+            for t in floating:
+                board.Remove(t)
+            fillZones(board)
+            board.Save(outBoard)
+            after = runDrc(outBoard, os.path.join(args.out, "drc.json"))
+            if len(after["unconnected_items"]) <= before:
+                drc = after
+                log(f"floating ground: {len(floating)} vias and tracks joined to no GND pad removed "
+                    f"({before} -> {len(after['unconnected_items'])} unconnected)")
+            else:
+                for t in floating:
+                    board.Add(t)
+                fillZones(board)
+                board.Save(outBoard)
+                drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
+                log(f"floating ground: removing {len(floating)} vias and tracks left more unconnected "
+                    f"({before} -> {len(after['unconnected_items'])}); kept")
     missed = sorted({m.group(2) + "." + m.group(1) for u in drc["unconnected_items"] for it in u["items"]
                      for m in [re.search(r"[Pp]ad (\S+) \[GND\] of (\S+)", it["description"])] if m})
     if missed:
