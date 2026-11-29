@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import shapely
-from native import edt
+from native import edt, edtNear
 from shapely.geometry import LineString, Point, box
 
 NLAYERS = 4
@@ -205,10 +205,24 @@ class Space:
         return out
 
     # ---- distance fields ---------------------------------------------------------
-    def foreignDist(self, net, layer, win, reach=0.9, fixedOnly=False, nets=None, only=None):
+    def capCells(self, need):
+        """Cells a distance transform has to be right up to, for tests against `need` mm."""
+        return None if need is None else int(math.ceil(need / self.g)) + 2
+
+    @staticmethod
+    def ownedBy(sub, own):
+        """Cells of an ownership raster that belong to one of the nets `own`."""
+        out = np.zeros(sub.shape, bool)
+        for n in own:
+            out |= sub == n
+        return out
+
+    def foreignDist(self, net, layer, win, reach=0.9, fixedOnly=False, nets=None, only=None, need=None):
         """Distance (mm) from each cell centre in win to the nearest copper of another net
         (`nets`: several nets count as own, e.g. both of a differential pair). only: "fine"
-        counts just the copper of classes below the default clearance, "coarse" the rest."""
+        counts just the copper of classes below the default clearance, "coarse" the rest.
+        need: the largest distance (mm) the caller will test against; further than that the
+        result only has to read as further, which is much less work."""
         # copper of no net (HARD) is nobody's: not even a pair's centreline, which searches
         # as net -1 to have both its nets' copper count as foreign
         own = tuple(n for n in (nets if nets else (net,)) if n != HARD)
@@ -222,15 +236,15 @@ class Space:
             fine = self.fine[layer, I0:I1, J0:J1] if layer is not None else self.fine[:, I0:I1, J0:J1]
             sub = np.where(fine if only == "coarse" else ~fine, 0, sub)
         if layer is None:  # any layer (through vias)
-            free = ~((sub != 0) & ~np.isin(sub, own)).any(axis=0)
+            taken = ((sub != 0) & ~self.ownedBy(sub, own)).any(axis=0)
         else:
-            free = (sub == 0) | np.isin(sub, own)
-        if free.all():
+            taken = (sub != 0) & ~self.ownedBy(sub, own)
+        if not taken.any():
             return np.full((i1 - i0, j1 - j0), 1e3, np.float32)
-        d = edt(~free) * self.g
+        d = edt(taken, self.capCells(need)) * self.g
         return d[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
 
-    def maskDist(self, arr2d, win, reach=0.9, pred=None):
+    def maskDist(self, arr2d, win, reach=0.9, pred=None, need=None):
         i0, j0, i1, j1 = win
         r = int(math.ceil(reach / self.g))
         I0, J0 = max(i0 - r, 0), max(j0 - r, 0)
@@ -240,7 +254,7 @@ class Space:
             sub = pred(sub)
         if not sub.any():
             return np.full((i1 - i0, j1 - j0), 1e3, np.float32)
-        d = edt(sub) * self.g
+        d = edtNear(sub, self.capCells(need)) * self.g
         return d[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
 
     # ---- exact checks ------------------------------------------------------------
