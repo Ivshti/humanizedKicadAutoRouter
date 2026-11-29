@@ -93,6 +93,8 @@ class Knobs:
     joinMm: float = 6.0          # bundle members whose ends are this close share a corridor
     maxGroup: int = 6
     maxExpand: int = 30_000_000
+    twoLayerGround: str = "pour"  # a two-layer board's GND: "pour" = poured on both sides and
+                                 # stitched, pads fanned out to it; "wire" = routed as a rail
 
 
 # a power rail by name, for boards whose net classes do not say: a voltage (5V, 3V3,
@@ -198,8 +200,8 @@ class Router:
         self.netName = {i: n for n, i in self.netId.items()}
         # nets the board has; a board of four or more layers with no planes drawn gets a
         # ground plane on its inner layers, a two-layer board has no planes
-        self.planeNets = (set(model.planes) or ({"GND"} if model.copperLayers >= 4 else set())) \
-            & set(self.netId)
+        groundPlane = model.copperLayers >= 4 or self.k.twoLayerGround == "pour"
+        self.planeNets = (set(model.planes) or ({"GND"} if groundPlane else set())) & set(self.netId)
         self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}
         self.routes = {}

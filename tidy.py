@@ -38,6 +38,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import json
 from collections import defaultdict
 
@@ -783,9 +784,10 @@ def keepJoined(board, edits, log, label):
     return kept
 
 
-def keepSafe(board, edits, judge, base, log, label):
+def keepSafe(board, edits, judge, base, log, label, deadline=None):
     """Apply edits, keeping those that leave the DRC no worse than base: all at once,
-    else in halves. Returns (kept edits, new base)."""
+    else in halves (not past the deadline: each half costs a DRC run). Returns (kept
+    edits, new base)."""
     if not edits:
         return [], base
     undo = []
@@ -798,20 +800,27 @@ def keepSafe(board, edits, judge, base, log, label):
     if len(edits) == 1:
         log(f"tidy {label}: kept back (DRC worse: {base} -> {score}): {describe(edits[0])}")
         return [], base
+    if deadline and time.perf_counter() > deadline:
+        log(f"tidy {label}: out of time, {len(edits)} edits kept back unsorted")
+        return [], base
     mid = len(edits) // 2
-    keptA, base = keepSafe(board, edits[:mid], judge, base, log, label)
-    keptB, base = keepSafe(board, edits[mid:], judge, base, log, label)
+    keptA, base = keepSafe(board, edits[:mid], judge, base, log, label, deadline)
+    keptB, base = keepSafe(board, edits[mid:], judge, base, log, label, deadline)
     return keptA + keptB, base
 
 
-def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND"):
+def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", deadline=None):
     """Run the clean-up classes in order. report: list what each class would do and
-    change nothing. Returns {class: edits kept (or found)}."""
+    change nothing. Past the deadline no further class is started. Returns {class: edits
+    kept (or found)}."""
     base, apart = judge(board)
     allNets = {t.GetNetname() for t in board.GetTracks()}
     complete = allNets - apart
     done = {}
     for cls in classes:
+        if deadline and time.perf_counter() > deadline:
+            log(f"tidy: out of time before {cls}; the rest is left as routed")
+            break
         nets = complete if cls in COMPLETE_ONLY else None
         total = []
         for _ in range(20):   # dangling stubs peel off one piece per round
@@ -821,7 +830,7 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND"):
                 break
             if not edits:
                 break
-            kept, base = keepSafe(board, keepJoined(board, edits, log, cls), judge, base, log, cls)
+            kept, base = keepSafe(board, keepJoined(board, edits, log, cls), judge, base, log, cls, deadline)
             if cls == "padStub":
                 # kept back: the pour needs the track; a pad of a part with more than two
                 # pads may take a solid joint instead
@@ -833,7 +842,7 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND"):
                     if fp is None or len(list(fp.Pads())) <= 2:
                         continue
                     more, base = keepSafe(board, [[op for op in e if op[0] == "remove"] + [("solid", pad)]],
-                                          judge, base, log, cls)
+                                          judge, base, log, cls, deadline)
                     kept += more
             total += kept
             if not kept or cls not in ("dangling", "collinear", "overshoot"):
@@ -845,7 +854,7 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND"):
                 more = 0
                 for again in ("dangling", "loneVia"):
                     edits = FINDERS[again](board, complete)
-                    kept, base = keepSafe(board, keepJoined(board, edits, log, again), judge, base, log, again)
+                    kept, base = keepSafe(board, keepJoined(board, edits, log, again), judge, base, log, again, deadline)
                     (done["dangling"] if again == "dangling" else total).extend(kept)
                     more += len(kept)
                 if not more:

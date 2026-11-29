@@ -12,6 +12,7 @@ import math
 import re
 import os
 import shutil
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -649,6 +650,87 @@ def cleanup(router, log, deadline=None, rounds=2):
             log(f"pair {lead.net}/{follow.net}: coupled {was:.0%} -> {router.coupling(lead, follow):.0%}")
 
 
+# variant i of a portfolio: (seed, knob overrides). Variant 0 is the plain run.
+PORTFOLIO = [(0, []), (1, ["viaMm=3"]), (2, []), (3, ["viaMm=8"]), (4, []), (5, ["viaMm=3"])]
+# per-variant memory: what a run holds besides its rasters, plus bytes per raster cell
+# (measured peaks: 1.9 GB on 1.5 M cells, 3.3 GB on 12.7 M cells)
+VARIANT_BASE_MB, VARIANT_MB_PER_MCELL = 1500.0, 150.0
+# DRC errors that the routing itself can cause (silk, courtyards and library checks are the
+# board's own)
+ROUTING_ERRORS = {"clearance", "shorting_items", "hole_clearance", "tracks_crossing", "track_width",
+                  "copper_edge_clearance", "via_dangling", "track_dangling", "annular_width",
+                  "drill_out_of_range", "via_diameter", "hole_to_hole", "solder_mask_bridge"}
+
+
+def runPortfolio(args, src, name, log):
+    """Route variants of the board in parallel processes and keep the best: fewest
+    unconnected items, then fewest routing DRC errors, then fewest vias. Returns False when
+    the board leaves room for one variant only (the caller then routes it itself)."""
+    board = pcbnew.LoadBoard(src)
+    bb = board.GetBoardEdgesBoundingBox()
+    if bb.GetWidth() <= 0 or bb.GetHeight() <= 0:
+        bb = board.ComputeBoundingBox(False)
+    grid = Knobs().grid
+    for kv in args.knob:
+        if kv.startswith("grid="):
+            grid = float(kv.split("=", 1)[1])
+    mcells = (bb.GetWidth() / 1e6 / grid + 40) * (bb.GetHeight() / 1e6 / grid + 40) / 1e6
+    each = VARIANT_BASE_MB + VARIANT_MB_PER_MCELL * mcells
+    n = min(args.portfolio, len(PORTFOLIO), max(1, int(args.portfolio_mb // each)))
+    log(f"portfolio: {n} of {args.portfolio} variants fit ({mcells:.1f} M cells, ~{each:.0f} MB each, "
+        f"{args.portfolio_mb:.0f} MB for all)")
+    if n < 2:
+        return False
+    passOn, skip = [], {"--out", "--seed", "--portfolio", "--portfolio-mb"}
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        key = a.split("=", 1)[0]
+        if key in skip:
+            i += 1 if "=" in a else 2
+            continue
+        passOn.append(a)
+        i += 1
+    procs = []
+    for v in range(n):
+        seed, knobs = PORTFOLIO[v]
+        out = os.path.join(args.out, f"variant{v}")
+        os.makedirs(out, exist_ok=True)
+        cmd = [sys.executable, os.path.abspath(__file__)] + passOn + ["--out", out, "--seed", str(seed + args.seed)]
+        for kv in knobs:
+            if not any(x.startswith(kv.split("=")[0] + "=") for x in args.knob):
+                cmd += ["--knob", kv]
+        logf = open(os.path.join(out, "log.txt"), "w")
+        procs.append((v, out, subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                               env={**os.environ, "PYTHONHASHSEED": "0"}), logf))
+    results = []
+    for v, out, p, logf in procs:
+        p.wait()
+        logf.close()
+        summ = os.path.join(out, "summary.json")
+        if p.returncode != 0 or not os.path.exists(summ):
+            log(f"portfolio: variant {v} failed (exit {p.returncode}); see {out}/log.txt")
+            continue
+        with open(summ) as f:
+            sm = json.load(f)
+        errors = sum(c for t, c in sm["violations"].items() if t in ROUTING_ERRORS)
+        results.append(((sm["unconnected"], errors, sm["vias"]), v, out, sm))
+        log(f"portfolio: variant {v} (seed {PORTFOLIO[v][0] + args.seed}, {' '.join(PORTFOLIO[v][1]) or 'defaults'}): "
+            f"{sm['unconnected']} unconnected, {errors} routing DRC errors, {sm['vias']} vias")
+    if not results:
+        raise RuntimeError("portfolio: every variant failed; see the variant logs under " + args.out)
+    key, v, out, sm = min(results)
+    for f in os.listdir(out):
+        if f.startswith(name + ".") or f in ("drc.json", "summary.json"):
+            shutil.copy(os.path.join(out, f), os.path.join(args.out, f))
+    with open(os.path.join(args.out, "portfolio.json"), "w") as f:
+        json.dump([dict(variant=vv, seed=PORTFOLIO[vv][0] + args.seed, knobs=PORTFOLIO[vv][1], **s)
+                   for _, vv, _, s in results], f, indent=1)
+    log(f"portfolio: kept variant {v} ({key[0]} unconnected, {key[1]} routing DRC errors, {key[2]} vias)")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("board")
@@ -677,6 +759,11 @@ def main():
     ap.add_argument("--seed", type=int, default=0,
                     help="run number: the same board, options and seed give the same result; another "
                          "seed tries the connections in a slightly different order (default 0)")
+    ap.add_argument("--portfolio", type=int, default=1, metavar="N",
+                    help="route N variants side by side (other seeds, cheaper and dearer vias) and keep "
+                         "the most complete; fewer when the board is too big for --portfolio-mb")
+    ap.add_argument("--portfolio-mb", type=float, default=7000.0,
+                    help="memory the variants may use together, in MB (default 7000)")
     args = ap.parse_args()
     if os.environ.get("PYTHONHASHSEED") != "0":
         # Python orders sets of names differently in every process unless told otherwise:
@@ -706,16 +793,17 @@ def main():
         with open(os.path.join(args.out, "fp-lib-table"), "w") as f:
             f.write(text)
     outBoard = os.path.join(args.out, name + ".kicad_pcb")
+    if args.portfolio > 1 and runPortfolio(args, src, name, log):
+        return
 
     board = pcbnew.LoadBoard(src)
     boardZones = boardPlanes(board)
     ripCopper(board, keep=boardZones)
     model = loadModel(board, os.path.join(srcDir, name + ".kicad_pro"))
     # a board without inner zones gets solid ground on its inner layers; a two-layer board
-    # has none, so its ground is wired like any other net
+    # has none: its ground is the outer pours (twoLayerGround "pour") or wired as a rail
     innerGnd = not boardZones and model.copperLayers >= 4
-    model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else \
-        ({"GND": None} if innerGnd else {})
+    model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else {}
     log(f"model: {len(model.pads)} pads, {len(model.nets)} nets, {len(model.keepouts)} keepouts, "
         f"{model.copperLayers} copper layers, {len(model.copper)} pieces of copper text or graphics")
     if model.outlineGuessed:
@@ -825,7 +913,8 @@ def main():
         unrouted = routeAll(router, conns, bundles, block, log,
                             deadline=t0 + args.minutes * 60 * 0.75)
         audit(router, log, "negotiation")
-        cleanup(router, log, deadline=deadline)
+        # the finishing stages (pours, stitching, DRC, tidy) need the last part of the budget
+        cleanup(router, log, deadline=t0 + args.minutes * 60 * 0.85)
         reconnect(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")], log, deadline)
         skewRules = readSkewRules(os.path.join(srcDir, name + ".kicad_dru"))
 
@@ -922,7 +1011,7 @@ def main():
     if args.tidy != "off":
         judge = Judge(os.path.join(args.out, "tidy"), name, os.path.join(srcDir, name + ".kicad_pro"),
                       os.path.join(srcDir, name + ".kicad_dru"))
-        tidy(board, judge, log, report=args.tidy == "report")
+        tidy(board, judge, log, report=args.tidy == "report", deadline=deadline)
         if args.tidy != "report":
             board.Save(outBoard)
             drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
