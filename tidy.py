@@ -100,12 +100,36 @@ def uid(item):
     return item.m_Uuid.AsString()
 
 
+_index = {}   # id(board) -> (tracks and vias by net, pads by net): read once per board state
+
+
+def netItems(board, net):
+    """(tracks and vias, pads) of `net`, indexed once for the board as it stands; an edit
+    (apply, revert) drops the index."""
+    ix = _index.get(id(board))
+    if ix is None:
+        copper, pads = defaultdict(list), defaultdict(list)
+        for t in board.GetTracks():
+            copper[t.GetNetname()].append(t)
+        for fp in board.GetFootprints():
+            for pad in fp.Pads():
+                if pad.GetNetname():
+                    pads[pad.GetNetname()].append(pad)
+        ix = _index[id(board)] = (copper, pads)
+    return ix[0].get(net, ()), ix[1].get(net, ())
+
+
+def edited(board):
+    _index.pop(id(board), None)
+
+
 def touchesAt(board, item, p, layer, net, skip=(), pads=True):
     """Whether something of `net` other than `item` (and `skip`) touches point p on
     `layer`: a track end or body, a via, a pad (pads=False: copper other than pads)."""
     other = {uid(item)} | {uid(s) for s in skip}
-    for t in board.GetTracks():
-        if uid(t) in other or t.GetNetname() != net:
+    copper, netPads = netItems(board, net)
+    for t in copper:
+        if uid(t) in other:
             continue
         if t.GetClass() == "PCB_VIA":
             if t.IsOnLayer(layer) and math.dist(p, xy(t.GetPosition())) <= t.GetWidth(layer) / 2:
@@ -116,12 +140,7 @@ def touchesAt(board, item, p, layer, net, skip=(), pads=True):
                 return True
     if not pads:
         return False
-    for fp in board.GetFootprints():
-        for pad in fp.Pads():
-            if pad.GetNetname() == net and pad.IsOnLayer(layer) and \
-                    pad.HitTest(pcbnew.VECTOR2I(int(p[0]), int(p[1]))):
-                return True
-    return False
+    return any(pad.IsOnLayer(layer) and pad.HitTest(pcbnew.VECTOR2I(int(p[0]), int(p[1]))) for pad in netPads)
 
 
 def zoneTouches(board, p, layer, net):
@@ -165,9 +184,10 @@ def findOverlap(board, nets=None):
             if pad.GetNetname():
                 pads[pad.GetNetname()].append(pad)
     for (net, layer), ts in groups.items():
-        padCentred = [(padShape(pd, layer), xy(pd.GetPosition())) for pd in pads.get(net, ())
+        padCentred = [(padShape(pd, layer).buffer(TOL), xy(pd.GetPosition())) for pd in pads.get(net, ())
                       if pd.IsOnLayer(layer) and padShape(pd, layer) is not None]
-        padGeom = [g for g, _ in padCentred]
+        padGeom = [padShape(pd, layer) for pd in pads.get(net, ())
+                   if pd.IsOnLayer(layer) and padShape(pd, layer) is not None]
         padGeom = [g for g in padGeom if g is not None]
         shapes = [trackGeom(t) for t in ts]
         tree = STRtree(shapes)
@@ -209,9 +229,10 @@ def strictGraph(board, net, gone=()):
     overlaps (a wide track over a neighbouring pin) does not count, nor does the pour.
     Returns ({key: set of keys}, pad keys); pads are ("pad", i), copper its uuid."""
     gone = set(gone)
-    items = [t for t in board.GetTracks() if t.GetNetname() == net and uid(t) not in gone]
+    copper, pads = netItems(board, net)
+    items = [t for t in copper if uid(t) not in gone]
     layers = tuple(board.GetEnabledLayers().CuStack())   # every copper layer of the board
-    pads = [pd for fp in board.GetFootprints() for pd in fp.Pads() if pd.GetNetname() == net]
+    pads = list(pads)
     geoms, meta = [], []   # meta: (key, layers, kind)
     for i, pd in enumerate(pads):
         for l in layers:
@@ -306,8 +327,8 @@ def _entersPad(s, ts, gone, padCentred):
     """Whether track s is part of a route's way on to a pad: an end inside the pad, and
     no other track (one not joined end to end with s) already reaches the pad's centre."""
     ends = (xy(s.GetStart()), xy(s.GetEnd()))
-    for g, c in padCentred:
-        if not any(g.buffer(TOL).contains(Point(p)) for p in ends):
+    for g, c in padCentred:   # g: the pad's copper grown by TOL
+        if not any(g.contains(Point(p)) for p in ends):
             continue
         reached = False
         for o in ts:
@@ -407,8 +428,9 @@ def findCollinear(board, nets=None):
 def _onlyTheseAt(board, p, layer, net, items):
     """Nothing but `items` touches p on layer (no via, pad, or third track)."""
     mine = {uid(i) for i in items}
-    for it in board.GetTracks():
-        if uid(it) in mine or it.GetNetname() != net:
+    copper, netPads = netItems(board, net)
+    for it in copper:
+        if uid(it) in mine:
             continue
         if it.GetClass() == "PCB_VIA":
             if math.dist(p, xy(it.GetPosition())) <= it.GetWidth(layer) / 2:
@@ -416,12 +438,7 @@ def _onlyTheseAt(board, p, layer, net, items):
         elif it.GetLayer() == layer:
             if LineString([xy(it.GetStart()), xy(it.GetEnd())]).distance(Point(p)) <= it.GetWidth() / 2:
                 return False
-    for fp in board.GetFootprints():
-        for pad in fp.Pads():
-            if pad.GetNetname() == net and pad.IsOnLayer(layer) and \
-                    pad.HitTest(pcbnew.VECTOR2I(int(p[0]), int(p[1]))):
-                return False
-    return True
+    return not any(pad.IsOnLayer(layer) and pad.HitTest(pcbnew.VECTOR2I(int(p[0]), int(p[1]))) for pad in netPads)
 
 
 def findOvershoot(board, nets=None):
@@ -682,10 +699,15 @@ FINDERS = dict(overlap=findOverlap, inPad=findInPad, collinear=findCollinear, ov
                dangling=findDangling, loneVia=findLoneVia, padlessGnd=findPadlessGnd, stale=findStale,
                padStub=findPadStub)
 COMPLETE_ONLY = {"overshoot", "dangling", "loneVia", "padlessGnd", "stale"}
+# classes whose edits leave the copper as it was (a piece buried in its net's other copper
+# removed, two pieces on one line made one): KiCad's verdict cannot change, so they need no
+# DRC run and still run when the time is up
+UNCHANGED = {"overlap", "collinear"}
 
 
 # ---- applying, undoing, judging ------------------------------------------------------------
 def apply(board, edit):
+    edited(board)
     undo = []
     for op in edit:
         if op[0] == "pad":
@@ -705,6 +727,7 @@ def apply(board, edit):
 
 
 def revert(board, undo):
+    edited(board)
     for op in reversed(undo):
         if op[0] == "add":
             board.Add(op[1])
@@ -866,20 +889,30 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
     """Run the clean-up classes in order. report: list what each class would do and
     change nothing. nets: only copper of these nets is edited (None: every net); fixed:
     uuids of copper that is never edited (the designer's, when routing around it). Past
-    the deadline no further class is started. Returns {class: edits kept (or found)}."""
-    base, apart = judge(board)
+    the deadline only the classes that leave the copper as it is (UNCHANGED: no DRC run
+    needed) still run. Returns {class: edits kept (or found)}."""
+    edited(board)   # the board may have changed since an earlier call
     allNets = {t.GetNetname() for t in board.GetTracks()}
-    complete = allNets - apart
     scope = None if nets is None else set(nets)
     done = {}
+    state = {}   # base: the DRC verdict edits are judged against; complete: nets not apart
+
+    def judged():
+        if "base" not in state:
+            state["base"], apart = judge(board)
+            state["complete"] = allNets - apart
+        return state["base"]
 
     def find(cls, which):
         return [e for e in FINDERS[cls](board, which) if inScope(e, scope, fixed)]
+    late = []
     for cls in classes:
-        if deadline and time.perf_counter() > deadline:
-            log(f"tidy: out of time before {cls}; the rest is left as routed")
-            break
-        which = complete if cls in COMPLETE_ONLY else None
+        if cls not in UNCHANGED and deadline and time.perf_counter() > deadline:
+            late.append(cls)
+            continue
+        if cls in COMPLETE_ONLY:
+            judged()
+        which = state["complete"] if cls in COMPLETE_ONLY else None
         total = []
         for _ in range(20):   # dangling stubs peel off one piece per round
             edits = find(cls, which)
@@ -888,7 +921,14 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
                 break
             if not edits:
                 break
-            kept, base = keepSafe(board, keepJoined(board, edits, log, cls), judge, base, log, cls, deadline)
+            if cls in UNCHANGED:
+                # the copper stays as it was: the strict joins are all there is to check
+                kept = keepJoined(board, edits, log, cls)
+                for e in kept:
+                    apply(board, e)
+            else:
+                kept, state["base"] = keepSafe(board, keepJoined(board, edits, log, cls), judge, judged(), log,
+                                               cls, deadline)
             if cls == "padStub":
                 # kept back: the pour needs the track; a pad of a part with more than two
                 # pads may take a solid joint instead
@@ -899,8 +939,8 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
                     fp = pad.GetParentFootprint()
                     if fp is None or len(list(fp.Pads())) <= 2:
                         continue
-                    more, base = keepSafe(board, [[op for op in e if op[0] == "remove"] + [("solid", pad)]],
-                                          judge, base, log, cls, deadline)
+                    more, state["base"] = keepSafe(board, [[op for op in e if op[0] == "remove"] + [("solid", pad)]],
+                                                   judge, state["base"], log, cls, deadline)
                     kept += more
             total += kept
             if not kept or cls not in ("dangling", "collinear", "overshoot"):
@@ -911,8 +951,9 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
             for _ in range(5):
                 more = 0
                 for again in ("dangling", "loneVia"):
-                    edits = find(again, complete)
-                    kept, base = keepSafe(board, keepJoined(board, edits, log, again), judge, base, log, again, deadline)
+                    edits = find(again, state["complete"])
+                    kept, state["base"] = keepSafe(board, keepJoined(board, edits, log, again), judge,
+                                                   state["base"], log, again, deadline)
                     (done["dangling"] if again == "dangling" else total).extend(kept)
                     more += len(kept)
                 if not more:
@@ -923,7 +964,10 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=Non
         if report:
             for e in total:
                 log(f"  {describe(e)}")
+    if late:
+        log(f"tidy: out of time for {', '.join(late)}; left as routed")
     if not report:
         fillZones(board)
-    log(f"tidy: DRC {base[1]} copper violations, {base[0]} unconnected ({judge.runs} DRC runs)")
+    if "base" in state:
+        log(f"tidy: DRC {state['base'][1]} copper violations, {state['base'][0]} unconnected ({judge.runs} DRC runs)")
     return done
