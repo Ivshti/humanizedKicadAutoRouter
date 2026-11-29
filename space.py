@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import shapely
-from native import edt
+from native import MAX_CAP, edt, edtNear, kernel
 from shapely.geometry import LineString, Point, box
 
 NLAYERS = 4
@@ -205,10 +205,24 @@ class Space:
         return out
 
     # ---- distance fields ---------------------------------------------------------
-    def foreignDist(self, net, layer, win, reach=0.9, fixedOnly=False, nets=None, only=None):
+    def capCells(self, need):
+        """Cells a distance transform has to be right up to, for tests against `need` mm."""
+        return None if need is None else int(math.ceil(need / self.g)) + 2
+
+    @staticmethod
+    def ownedBy(sub, own):
+        """Cells of an ownership raster that belong to one of the nets `own`."""
+        out = np.zeros(sub.shape, bool)
+        for n in own:
+            out |= sub == n
+        return out
+
+    def foreignDist(self, net, layer, win, reach=0.9, fixedOnly=False, nets=None, only=None, need=None):
         """Distance (mm) from each cell centre in win to the nearest copper of another net
         (`nets`: several nets count as own, e.g. both of a differential pair). only: "fine"
-        counts just the copper of classes below the default clearance, "coarse" the rest."""
+        counts just the copper of classes below the default clearance, "coarse" the rest.
+        need: the largest distance (mm) the caller will test against; further than that the
+        result only has to read as further, which is much less work."""
         # copper of no net (HARD) is nobody's: not even a pair's centreline, which searches
         # as net -1 to have both its nets' copper count as foreign
         own = tuple(n for n in (nets if nets else (net,)) if n != HARD)
@@ -217,20 +231,33 @@ class Space:
         I0, J0 = max(i0 - r, 0), max(j0 - r, 0)
         I1, J1 = min(i1 + r, self.H), min(j1 + r, self.W)
         src = self.fixed if fixedOnly else self.occ
+        cap = self.capCells(need)
+        if cap is not None and cap <= MAX_CAP and i1 > i0 and j1 > j0 and src.flags.c_contiguous \
+                and src.dtype == np.int16 and self.fine.flags.c_contiguous and self.fine.dtype == bool:
+            # the capped case, in one pass in the kernel (the same numbers as below)
+            out = np.empty((i1 - i0, j1 - j0), np.float32)
+            ownNets = np.array(own, np.int16)
+            mode = 0 if only is None else 2 if only == "coarse" else 1
+            if not kernel.foreignDist(src.ctypes.data, src.shape[0], self.H, self.W, -1 if layer is None else layer,
+                                      I0, J0, I1, J1, ownNets.ctypes.data, len(own),
+                                      self.fine.ctypes.data if mode else None, mode, cap, self.g,
+                                      out.ctypes.data, i0 - I0, j0 - J0, i1 - i0, j1 - j0):
+                out.fill(1e3)
+            return out
         sub = src[layer, I0:I1, J0:J1] if layer is not None else src[:, I0:I1, J0:J1]
         if only is not None:
             fine = self.fine[layer, I0:I1, J0:J1] if layer is not None else self.fine[:, I0:I1, J0:J1]
             sub = np.where(fine if only == "coarse" else ~fine, 0, sub)
         if layer is None:  # any layer (through vias)
-            free = ~((sub != 0) & ~np.isin(sub, own)).any(axis=0)
+            taken = ((sub != 0) & ~self.ownedBy(sub, own)).any(axis=0)
         else:
-            free = (sub == 0) | np.isin(sub, own)
-        if free.all():
+            taken = (sub != 0) & ~self.ownedBy(sub, own)
+        if not taken.any():
             return np.full((i1 - i0, j1 - j0), 1e3, np.float32)
-        d = edt(~free) * self.g
+        d = edt(taken, self.capCells(need)) * self.g
         return d[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
 
-    def maskDist(self, arr2d, win, reach=0.9, pred=None):
+    def maskDist(self, arr2d, win, reach=0.9, pred=None, need=None):
         i0, j0, i1, j1 = win
         r = int(math.ceil(reach / self.g))
         I0, J0 = max(i0 - r, 0), max(j0 - r, 0)
@@ -240,7 +267,7 @@ class Space:
             sub = pred(sub)
         if not sub.any():
             return np.full((i1 - i0, j1 - j0), 1e3, np.float32)
-        d = edt(sub) * self.g
+        d = edtNear(sub, self.capCells(need)) * self.g
         return d[i0 - I0:i1 - I0, j0 - J0:j1 - J0]
 
     # ---- exact checks ------------------------------------------------------------
@@ -253,6 +280,15 @@ class Space:
         near = [(a, c) for a, c in local if a.distance(geom) <= reach] if local else ()
         mine = [c for a, c in near if a.intersects(geom)]
         minx, miny, maxx, maxy = geom.bounds
+
+        def apart(other, need):
+            """The two bounding boxes alone are `need` apart: no call for the exact distance."""
+            b = other.__dict__.get("_bounds")
+            if b is None:
+                b = other.__dict__["_bounds"] = other.geom.bounds
+            dx = max(b[0] - maxx, minx - b[2], 0.0)
+            dy = max(b[1] - maxy, miny - b[3], 0.0)
+            return dx * dx + dy * dy >= need * need
         bad = []
         for other in self.query(layers, (minx - reach, miny - reach, maxx + reach, maxy + reach)):
             if other.iid in ignore:
@@ -295,6 +331,6 @@ class Space:
                     need = min(cs)
             if other.kind == "edge":
                 need = self.edgeClearance
-            if geom.distance(other.geom) < need - 1e-4:
+            if not apart(other, need) and geom.distance(other.geom) < need - 1e-4:
                 bad.append(other)
         return bad

@@ -21,7 +21,7 @@ from shapely.ops import unary_union
 
 import native
 from boardModel import B, F, IN1, IN2
-from native import edt
+from native import edt, edtNear
 from space import HARD, NLAYERS, Item, Space
 
 # shapely's round shapes are polygons inside the true circle; scale them so the polygon
@@ -77,6 +77,7 @@ class Knobs:
     ampMargin: float = 1.08
     hweight: float = 1.15
     minHeuristic: float = 0.3    # floor on the estimate's scale (search speed vs. optimality)
+    wallAwareEstimate: bool = True  # the search's estimate also knows the copper in the way
     negotiatePenalty: float = 6.0
     corridorTileMm: float = 2.0
     corridorOut: float = 3.0     # bundle members pay this much more outside their corridor
@@ -219,7 +220,9 @@ class Router:
         self.flowFloor = {}        # net: the narrowest its current-carrying copper may be (flows)
         self.inputNets = set()     # power nets that come in off a connector (flows)
         self.hist = np.zeros((NLAYERS, self.sp.H, self.sp.W), np.float32)
-        self.stats = {"searches": 0, "searchS": 0.0, "costS": 0.0, "commitS": 0.0}
+        self.stats = {"searches": 0, "searchS": 0.0, "costS": 0.0, "commitS": 0.0,
+                      "floodS": 0.0, "apart": 0, "walledIn": 0, "apartWhy": {}}
+        self.walledIn = False   # the last search failed and no larger window can do better
         self.corridors = None      # Corridors planner, once the bundle phase starts
         # each outer layer's main diagonal (corridors.py axis numbering); the other diagonal
         # costs extra on it, so the two layers run their long wiring crosswise
@@ -521,17 +524,20 @@ class Router:
         return out
 
     # ---- cost raster -------------------------------------------------------------------
-    def clearDist(self, nid, layer, win, clearance, fixedOnly=False, nets=None):
+    def clearDist(self, nid, layer, win, clearance, fixedOnly=False, nets=None, need=None):
         """Distance to other nets' copper, for tests of the form `distance >= half width +
         clearance + margin`: copper is stamped for the default clearance, so a search with
         less (a fine-pitch class) keeps the default from ordinary copper and only its own
-        from copper of the fine classes."""
+        from copper of the fine classes. need: the largest distance the caller tests
+        against (see Space.foreignDist)."""
         sp = self.sp
-        d = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets,
+        if need is not None and clearance < sp.defaultClearance - 1e-9:
+            need += max(sp.defaultClearance - clearance, self.fineClearance - clearance, 0.0)
+        d = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, need=need,
                            only="coarse" if clearance < sp.defaultClearance - 1e-9 else None)
         if clearance >= sp.defaultClearance - 1e-9:
             return d
-        fine = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, only="fine")
+        fine = sp.foreignDist(nid, layer, win, fixedOnly=fixedOnly, nets=nets, only="fine", need=need)
         return np.minimum(d - (sp.defaultClearance - clearance),
                           fine - max(self.fineClearance - clearance, 0.0))
 
@@ -554,7 +560,8 @@ class Router:
         own = np.zeros((h, w), bool)
         for it in ownPads:
             self.paint(own, win, it)
-        padDist = edt(own) * g if own.any() else np.full((h, w), 1e3)
+        padDist = edtNear(own, sp.capCells(max(k.escapeMm, k.escapeViaMm, 0.3))) * g if own.any() \
+            else np.full((h, w), 1e3)
         escape = padDist < k.escapeMm
         # a power track necks only to land on a pad narrower than itself
         narrowPads = [it for it in ownPads if it.kind == "pad" and padMinDim(it.pad) < rule.width - 1e-6]
@@ -563,54 +570,47 @@ class Router:
             m2 = np.zeros((h, w), bool)
             for it in narrowPads:
                 self.paint(m2, win, it)
-            neckZone = edt(m2) * g < k.neckMm
+            neckZone = edtNear(m2, sp.capCells(k.neckMm)) * g < k.neckMm
         hug = self.hugMasks(conn, rule, win, layers) if conn.kind == "sig" else None
         pair = self.pairBand(conn, rule, win, layers)
         cost = np.empty((len(layers), h, w), np.float32)
         wideOk = np.empty((len(layers), h, w), bool)
+        u8 = lambda a: np.ascontiguousarray(a, bool)
+        ptr = lambda a: a.ctypes.data if a is not None else None
+        neck = neckZone if neckZone.any() else None
+        hard = k.thermalHard and not plane
+        nearPad = u8(padDist < 0.3) if hard else None
+        escape = u8(escape)
         for li, l in enumerate(layers):
-            dAll = self.clearDist(nid, l, win, rule.clearance, nets=nets)
-            wideOk[li] = dAll >= rW
-            ok = wideOk[li] | (neckZone & (dAll >= rN))
-            soft = None
-            if negotiate:
-                # routes in the way will be ripped: judge width against fixed copper only
-                dFix = self.clearDist(nid, l, win, rule.clearance, fixedOnly=True, nets=nets)
-                okFix = (dFix >= rW) | (neckZone & (dFix >= rN))
-                soft = okFix & ~ok
-                ok = okFix
-                wideOk[li] = dFix >= rW
-            ok &= ~sp.trackKeep[l, i0:i1, j0:j1]
+            dAll = np.ascontiguousarray(self.clearDist(nid, l, win, rule.clearance, nets=nets, need=rW), np.float32)
+            # negotiation: routes in the way will be ripped, so width is judged against fixed
+            # copper only, and cells open only on that account pay the negotiation penalty
+            dFix = np.ascontiguousarray(self.clearDist(nid, l, win, rule.clearance, fixedOnly=True, nets=nets,
+                                                       need=rW), np.float32) if negotiate else None
+            frontNear = None
             front = np.zeros((h, w), bool)
-            for fl, cells in self.frontsIn(win):
+            for fl, cells in self.frontsIn(win):   # one zone's cells at a time: each is window-sized
                 if fl == l:
                     front |= cells
             if front.any():   # a keep-out: the track's edge, not its centre, stays out
-                ok &= edt(front) * g >= rule.width / 2 + m
-            if not plane:
-                ok &= ~(self.bodyKeep[l, i0:i1, j0:j1] & ~escape)
-                if k.thermalHard:
-                    ok &= ~(self.thermalCost[l, i0:i1, j0:j1] > 0) | (padDist < 0.3)
+                frontNear = u8(edtNear(front, sp.capCells(rule.width / 2 + m)) * g < rule.width / 2 + m)
             mult = 1.0
             if conn.prefLayer >= 0 and l != conn.prefLayer:
                 mult = k.otherLayerMult
-            c = np.full((h, w), mult, np.float32)
-            c += self.hist[l, i0:i1, j0:j1]
-            if not plane:
-                c += self.thermalCost[l, i0:i1, j0:j1]
-            if hug is not None:
-                own, other = hug
-                c[own[li]] *= k.attractMult
-                c[other[li] & ~own[li]] *= k.hugMult
-            if pair is not None:
-                c[pair[0][li]] *= k.pairMult
+            inside = None
             if conn.corridor is not None and l in (F, B):
-                inside = self.corridors.fine(conn.corridor, 0 if l == F else 1, win)
-                c[~inside & ~escape] *= k.corridorOut
-            if soft is not None:
-                c[soft] *= (1.0 + k.negotiatePenalty)
-            c[~ok] = -1
-            cost[li] = c
+                inside = u8(self.corridors.fine(conn.corridor, 0 if l == F else 1, win))
+            body = None if plane else self.boardRaster(self.bodyKeep, bool)[l, i0:i1, j0:j1]
+            thermal = None if plane else self.boardRaster(self.thermalCost, np.float32)[l, i0:i1, j0:j1]
+            # everything a cell's cost is made of, in one pass (see layerCost in astar.c)
+            self.kernel.layerCost(
+                h, w, dAll.ctypes.data, ptr(dFix), rW, rN, ptr(neck),
+                self.boardRaster(sp.trackKeep, bool)[l, i0:i1, j0:j1].ctypes.data, sp.W, ptr(frontNear),
+                ptr(body), sp.W, escape.ctypes.data, ptr(thermal), sp.W, int(hard), ptr(nearPad),
+                mult, self.boardRaster(self.hist, np.float32)[l, i0:i1, j0:j1].ctypes.data, sp.W,
+                ptr(hug[0][li]) if hug is not None else None, ptr(hug[1][li]) if hug is not None else None,
+                k.attractMult, k.hugMult, ptr(pair[0][li]) if pair is not None else None, k.pairMult,
+                ptr(inside), k.corridorOut, 1.0 + k.negotiatePenalty, cost[li].ctypes.data, wideOk[li].ctypes.data)
         # own pad interiors: always enterable by a track that stays inside the pad
         for it in endPads:
             wwin, mask = self.cachedMask(it, f"inner:{rule.narrow}")
@@ -628,21 +628,23 @@ class Router:
                     view[sub & (view < 0)] = 1.0
         # vias
         rv = rule.viaDia / 2
-        dAny = self.clearDist(nid, None, win, rule.clearance, fixedOnly=negotiate, nets=nets)
+        dAny = self.clearDist(nid, None, win, rule.clearance, fixedOnly=negotiate, nets=nets,
+                              need=rv + rule.clearance + m)
         viaok = dAny >= rv + rule.clearance + m
         viaok &= ~sp.viaKeep[i0:i1, j0:j1]
         front = np.zeros((h, w), bool)
         for _, cells in self.frontsIn(win):
             front |= cells
         if front.any():
-            viaok &= edt(front) * g >= rv + m
+            viaok &= edtNear(front, sp.capCells(rv + m)) * g >= rv + m
         if not plane:
             viaok &= ~(self.bodyViaKeep[i0:i1, j0:j1] & ~escape)
         # one cell of raster slack: a pad corner can rasterise one cell short
-        viaok &= sp.maskDist(sp.smdPad, win, pred=lambda a: np.isin(a, nets)) >= rv + 0.03 + g * math.sqrt(2) + extraMargin
+        padGap = rv + 0.03 + g * math.sqrt(2) + extraMargin
+        viaok &= sp.maskDist(sp.smdPad, win, pred=lambda a: sp.ownedBy(a, nets), need=padGap) >= padGap
         viaok &= self.holeDist[i0:i1, j0:j1] >= rule.viaDrill / 2 + self.m.minHoleToHole + m
-        viaok &= sp.maskDist(sp.viaAt, win, pred=lambda a: np.isin(a, nets)) >= \
-            rule.viaDrill + self.m.minHoleToHole + m
+        viaGap = rule.viaDrill + self.m.minHoleToHole + m
+        viaok &= sp.maskDist(sp.viaAt, win, pred=lambda a: sp.ownedBy(a, nets), need=viaGap) >= viaGap
         viaok = viaok.astype(np.uint8)
         # a bundle member or pair wants its vias at its escapes and planned layer changes
         # (a pair: beside the first net's vias); anywhere else a via costs more (marked 2)
@@ -664,6 +666,14 @@ class Router:
             viaok[(xs - p[0]) ** 2 + (ys - p[1]) ** 2 < r * r] = 0
         return cost, viaok, wideOk, None
 
+    def boardRaster(self, a, dtype):
+        """`a` as the kernel reads it (by address, a row every board width): refuses an array
+        that is laid out any other way rather than let the kernel read the wrong cells."""
+        if a.dtype != dtype or not a.flags.c_contiguous or a.shape[-2:] != (self.sp.H, self.sp.W):
+            raise TypeError(f"board raster must be C-contiguous {np.dtype(dtype)} (..., {self.sp.H}, {self.sp.W}); "
+                            f"got {a.dtype} {a.shape} contiguous={a.flags.c_contiguous}")
+        return a
+
     def pairBand(self, conn, rule, win, layers):
         """For a differential pair net whose partner is already routed: cells at the pair
         gap from the partner's tracks (per layer), and cells within reach of its vias.
@@ -683,7 +693,7 @@ class Router:
                 if it.kind == "track" and l in it.layers:
                     self.paint(m, win, it)
             if m.any():
-                d = edt(m) * g
+                d = edt(m, sp.capCells(gap + 2 * g)) * g
                 band[li] = (d >= gap) & (d <= gap + 2 * g)
         nearVia = np.zeros((h, w), bool)
         vias = [it for it in items if it.kind == "via"]
@@ -720,7 +730,7 @@ class Router:
                     self.paint(mOwn, win, it)
             for mask, out in ((mOwn, own), (mAll, other)):
                 if mask.any():
-                    d = edt(mask) * g
+                    d = edt(mask, sp.capCells(band + 2 * g)) * g
                     out[li] = (d >= band) & (d <= band + 2 * g)
         return own, other
 
@@ -769,11 +779,9 @@ class Router:
         h, w = i1 - i0, j1 - j0
         out = np.zeros((len(layers), h, w), bool)
         for it in items:
-            m2 = np.zeros((h, w), bool)
-            self.paint(m2, win, it, "land")
             for li, l in enumerate(layers):
                 if l in it.layers:
-                    out[li] |= m2
+                    self.paint(out[li], win, it, "land")
         out &= cost >= 0
         return out
 
@@ -809,6 +817,7 @@ class Router:
             srcItems = [it for it in srcItems if okLand(it)] or srcItems
             dstItems = [it for it in dstItems if okLand(it)] or dstItems
         win = sp.winFor(bounds, winPad)
+        self.walledIn = False
         t0 = time.perf_counter()
         cost, viaok, wideOk, _ = self.buildCost(conn, rule, win, layers, srcItems, dstItems,
                                                       negotiate, extraMargin)
@@ -817,10 +826,8 @@ class Router:
         src = self.endpointCells(srcItems, layers, win, cost)
         dst = self.endpointCells(dstItems, layers, win, cost)
         self.stats["costS"] += time.perf_counter() - t0
-        if not src.any() or (not dst.any() and not toPlane):
-            return None
         srcIdx = np.flatnonzero(src).astype(np.int32)
-        tgt = dst.astype(np.uint8)
+        tgt = dst.view(np.uint8)
         tvia = viaok.copy() if toPlane else None
         i0, j0, i1, j1 = win
         if tvia is not None and conn.net in self.planeCells:
@@ -834,12 +841,73 @@ class Router:
             if avoid is not None:
                 sub = cost[:, avoid]
                 cost[:, avoid] = np.where(sub > 0, sub * k.fanoutInsideMult, sub)
+        if not self.joinable(conn, cost, viaok, tvia, srcIdx, dst, win, srcItems, dstItems, self.FLOOD_CELLS):
+            return None
         cells, terminalVia = self.runKernel(conn, cost, viaok, wideOk, srcIdx, tgt, tvia, win, layers,
                                             viaMm, toPlane)
         if cells is None:
+            # the search ran out although both ends had room: flood them to the end, to know
+            # whether a larger window is worth building
+            self.joinable(conn, cost, viaok, tvia, srcIdx, dst, win, srcItems, dstItems, 0)
             return None
         return dict(cells=cells, terminalVia=terminalVia, srcItems=srcItems, dstItems=dstItems,
                     rule=rule, win=win)
+
+    # The flood before a search stops here: both ends have room. On 44 recorded searches that
+    # then ran out, the smaller end averaged 260k cells: 1.5M catches most of them for at most
+    # ~12 ms on a search that does get through (a flooded cell costs ~1/15 of a searched one).
+    FLOOD_CELLS = 1_500_000
+
+    def joinable(self, conn, cost, viaok, tvia, srcIdx, dst, win, srcItems, dstItems, maxCells):
+        """False when no path can exist in this window: the free cells around the two ends do
+        not join up (found by flooding from both ends in turn, far cheaper than a search that
+        has to run out of cells). maxCells: stop flooding there and call it joinable (0: flood
+        to the end). Sets walledIn when no larger window can help either: one
+        end's flood ran out without reaching a window edge that a larger window would move,
+        and everything that end may start from is inside this window. What a cell costs can
+        differ between windows, whether it is blocked cannot (a larger window only ever
+        blocks more of the same cells), so the walled-in end stays walled in."""
+        sp = self.sp
+        i0, j0, i1, j1 = win
+        t0 = time.perf_counter()
+        dstIdx = np.flatnonzero(dst).astype(np.int32)
+        cost = np.ascontiguousarray(cost)
+        visited = ctypes.c_int64(0)
+        openSides = (i0 > 0) | (j0 > 0) << 1 | (i1 < sp.H) << 2 | (j1 < sp.W) << 3
+        flags = self.kernel.reach(cost.shape[0], cost.shape[1], cost.shape[2], cost.ctypes.data,
+                                  viaok.ctypes.data, tvia.ctypes.data if tvia is not None else None,
+                                  srcIdx.ctypes.data, len(srcIdx), dstIdx.ctypes.data, len(dstIdx),
+                                  int(openSides), ctypes.c_int64(maxCells), ctypes.byref(visited))
+        self.stats["floodS"] += time.perf_counter() - t0
+        if flags < 0:
+            raise MemoryError(f"reach: no memory for a {cost.shape} window")
+        if flags & 33:   # met, or cut short
+            return True
+        self.stats["apart"] += 1
+
+        def within(items, key):
+            for it in items:
+                a0, b0, a1, b1 = self.cachedMask(it, key)[0]
+                if a0 < i0 or b0 < j0 or a1 > i1 or b1 > j1:
+                    return False
+            return True
+        # the room near the connection's own pads has rules of its own (body keep-outs lifted,
+        # necks): it is the same in every window only if those pads are whole in this one
+        ownPads = [it for it in srcItems + dstItems if it.kind == "pad" and (it.pad is conn.a or it.pad is conn.b)]
+        if within(ownPads, "copper"):
+            srcWalled = flags & 2 and not flags & 4 and within(srcItems, "land")
+            dstWalled = tvia is None and flags & 8 and not flags & 16 and within(dstItems, "land")
+            self.walledIn = bool(srcWalled or dstWalled)
+            self.stats["walledIn"] += self.walledIn
+        # for the log: why a larger window had to be tried (per end: it reached a window edge,
+        # or it has copper to start from outside the window)
+        why = "walled in" if self.walledIn else \
+            f"src {'edge' if flags & 4 else 'ran out' if flags & 2 else 'open'}" \
+            f"{'' if within(srcItems, 'land') else '+outside'}, " \
+            f"dst {'plane' if tvia is not None else 'edge' if flags & 16 else 'ran out' if flags & 8 else 'open'}" \
+            f"{'' if within(dstItems, 'land') else '+outside'}"
+        self.stats["apartWhy"][why] = self.stats["apartWhy"].get(why, 0) + 1
+        return False
 
     RING_PADS = 8   # a part with more pads than this is a chip with a ring of pins
 
@@ -869,19 +937,30 @@ class Router:
         k = self.k
         Ls, h, w = cost.shape
         vCost = (viaMm if viaMm is not None else k.viaMm) / k.grid
-        ys, xs = np.nonzero(tgt.any(axis=0)) if tgt.any() else (np.array([0]), np.array([0]))
-        tx0, tx1, ty0, ty1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        rows, cols = tgt.any(axis=(0, 2)), tgt.any(axis=(0, 1))   # the targets' bounding box
+        ys, xs = (np.flatnonzero(rows), np.flatnonzero(cols)) if rows.any() else (np.array([0]), np.array([0]))
+        tx0, tx1, ty0, ty1 = int(xs[0]), int(xs[-1]), int(ys[0]), int(ys[-1])
         maxPath = h * w * 2 + 16
         outPath = np.empty(min(maxPath, 4_000_000), np.int32)
         expanded = ctypes.c_int64(0)
         cost = np.ascontiguousarray(cost)
         # the distance estimate must not exceed what the cheapest cells cost, or the
         # search runs straight past discounted (hugging, pair-following) paths
-        free = cost[cost > 0]
-        hweight = k.hweight * max(min(1.0, float(free.min()) if free.size else 1.0), k.minHeuristic)
+        cheapest = float(self.kernel.minPositive(cost.ctypes.data, cost.size))   # 0: no cell above 0
+        hweight = k.hweight * max(min(1.0, cheapest if cheapest > 0 else 1.0), k.minHeuristic)
         layerDir = self.layerDir(layers) if conn.kind in ("sig", "pwr") else None
         t0 = time.perf_counter()
-        n = self.kernel.astar(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, ctypes.c_float(vCost),
+        left = lowC = None
+        if k.wallAwareEstimate and not toPlane:
+            # what is left to pay from each 8 x 8 tile, knowing the copper in the way (leftBound
+            # in astar.c): the search stops fanning out where the straight line is walled off
+            lowC = np.empty((Ls, (h + 7) // 8, (w + 7) // 8), np.float32)
+            left = np.empty_like(lowC)
+            if not self.kernel.leftBound(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, vCost,
+                                         vCost * k.farViaMult, tgt.ctypes.data, lowC.ctypes.data,
+                                         left.ctypes.data):
+                raise MemoryError(f"leftBound: no memory for a {cost.shape} window")
+        n = self.kernel.astarBounded(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, ctypes.c_float(vCost),
                               tgt.ctypes.data, tvia.ctypes.data if tvia is not None else None,
                               srcIdx.ctypes.data, len(srcIdx), ctypes.c_float(k.turn45Mm / k.grid),
                               ctypes.c_float(k.turn90Mm / k.grid),
@@ -889,7 +968,9 @@ class Router:
                               tx0, ty0, tx1, ty1, outPath.ctypes.data, len(outPath),
                               ctypes.c_int64(k.maxExpand), ctypes.byref(expanded), None,
                               ctypes.c_float(vCost * k.farViaMult),
-                              layerDir.ctypes.data if layerDir is not None else None)
+                              layerDir.ctypes.data if layerDir is not None else None,
+                              left.ctypes.data if left is not None else None,
+                              lowC.ctypes.data if lowC is not None else None)
         self.stats["searches"] += 1
         self.stats["searchS"] += time.perf_counter() - t0
         if n <= 0:
@@ -3458,7 +3539,7 @@ class Router:
         for extra in (0.0, 0.03, 0.03):
             for wp in winPads:
                 res = self.search(conn, layers, wp, negotiate=negotiate, extraMargin=extra, viaMm=viaMm)
-                if res is not None:
+                if res is not None or self.walledIn:
                     break
             if res is None:
                 return "fail", None
