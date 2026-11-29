@@ -93,8 +93,10 @@ class Knobs:
     joinMm: float = 6.0          # bundle members whose ends are this close share a corridor
     maxGroup: int = 6
     maxExpand: int = 30_000_000
-    twoLayerGround: str = "pour"  # a two-layer board's GND: "pour" = poured on both sides and
-                                 # stitched, pads fanned out to it; "wire" = routed as a rail
+    twoLayerGround: str = "hybrid"  # a two-layer board's GND: "hybrid" = wired pad to pad at rail
+                                 # width where it fits (last, never pushing anything), then poured
+                                 # on both sides and stitched; "pour" = poured only, pads fanned
+                                 # out to it; "wire" = routed as a rail, no pour
 
 
 # a power rail by name, for boards whose net classes do not say: a voltage (5V, 3V3,
@@ -165,6 +167,7 @@ class Conn:
     input: bool = False       # power coming in off a connector (a flow's source is one)
     viaGapMm: float = -1.0    # a fanout's via-to-pad gap when not fanoutViaGapMm (-1)
     thin: bool = False        # a plane fanout that did not fit at its pad's width: signal width
+    soft: bool = False        # wired where it fits, else left to the pour (two-layer GND links)
 
 
 @dataclass
@@ -202,6 +205,9 @@ class Router:
         # ground plane on its inner layers, a two-layer board has no planes
         # no pour without a board edge to fill to: a board with no outline wires its ground
         groundPlane = not model.outlineGuessed and (model.copperLayers >= 4 or self.k.twoLayerGround == "pour")
+        # a two-layer board whose ground is wired and then poured over (hybrid)
+        self.groundPoured = model.copperLayers < 4 and not model.outlineGuessed and \
+            self.k.twoLayerGround == "hybrid" and "GND" in self.netId
         self.planeNets = (set(model.planes) or ({"GND"} if groundPlane else set())) & set(self.netId)
         self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}

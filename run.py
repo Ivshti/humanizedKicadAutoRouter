@@ -34,6 +34,13 @@ from strategy import followLeaders, pairPartners, phaseOrder, plan
 from tidy import Judge, tidy
 
 
+def leftToPour(c):
+    """Connections the ground pour may make instead of copper: GND pads left to the pour
+    and the soft ground links of a two-layer board. Push and shove neither fights for
+    them nor counts them open."""
+    return (c.kind == "gnd" and c.net == "GND") or c.soft
+
+
 def layersFor(c):
     if c.kind == "gnd":
         return [c.a.side]
@@ -74,7 +81,7 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None, sta
     rounds = 0
     attempts = Counter()
     # everything planned except the GND pads left to the pour, plus whatever was queued
-    scored = [c for c in router.allConns if not (c.kind == "gnd" and c.net == "GND")]
+    scored = [c for c in router.allConns if not leftToPour(c)]
     queued = {id(c): c for c in queue if c.kind == "gnd" and c.net == "GND"}
     scored += list(queued.values())
     bestOpen, best = router.openCount(scored), router.snapshot()
@@ -122,8 +129,9 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None, sta
                 queue.append(c)
             else:
                 router.commit(c, res, items)
-            # a ripped stitching via is not put back: the field has vias to spare
-            queue += [r for r in ripped if r is not c and r.kind != "stitch"]
+            # a ripped stitching via is not put back: the field has vias to spare; a ripped
+            # ground link is left to the pour
+            queue += [r for r in ripped if r is not c and r.kind != "stitch" and not r.soft]
         elif st != "ok":
             queue.append(c)
     n = router.openCount(scored)
@@ -147,8 +155,9 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
     # block wiring (a block's own pairs early), GND and power first; bundles last, a pair
     # between blocks with its bundle in its corridor (laid first, a long pair took the room
     # the Nano's power needed: negotiation 59 -> ~150 rounds)
-    first = [c for c in order if not (c.bundle and c.kind == "sig")]
-    later = [c for c in order if c.bundle and c.kind == "sig"]
+    soft = [c for c in order if c.soft]   # two-layer ground links: last, left to the pour if need be
+    first = [c for c in order if not (c.bundle and c.kind == "sig") and not c.soft]
+    later = [c for c in order if c.bundle and c.kind == "sig" and not c.soft]
     router.reserveEscapes(order, log)
     # the pairs that escaped go first, as a person lays a bus out of a BGA or connector:
     # inside of the turn first; one that cannot be laid is routed net by net in its place
@@ -172,16 +181,19 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
         if st != "ok":
             failed.append(c)
     router.dropFronts()   # every pair has been tried: the room in front of escapes is free
+    laid = sum(router.route(c, layersFor(c), winPadsFor(c), viaMm=viaMmFor(c, k))[0] == "ok" for c in soft)
+    if soft:
+        log(f"ground links: {laid}/{len(soft)} wired; the pour joins the rest")
     log(f"pass 1: {len(order) - len(failed)}/{len(order)} routed in {time.perf_counter() - t0:.1f}s, "
         f"{len(failed)} failed: {Counter(c.kind for c in failed)}; {deferred} GND pads left to the pour"
         + (f"; {relaxed} block connections had to leave their parts' layer" if relaxed else ""))
     # GND pads the fanout could not reach are left to the outer pour; they are judged by DRC
     # a fight that has stopped paying leaves its time to the rescue rounds
     stall = max(30.0, 0.15 * (deadline - t0)) if deadline else None
-    rounds = negotiate(router, [c for c in failed if not (c.kind == "gnd" and c.net == "GND")],
+    rounds = negotiate(router, [c for c in failed if not leftToPour(c)],
                        log, maxRounds, deadline, stallS=stall)
     # a ripped route may have been holding other pads together than its own two
-    unrouted = reconnect(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")],
+    unrouted = reconnect(router, [c for c in conns if not leftToPour(c)],
                          log, deadline)
     locked = [c for c in unrouted if c.layerLock >= 0]
     if locked:
@@ -189,12 +201,12 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
         for c in locked:
             c.layerLock = -1
         negotiate(router, list(locked), log, maxRounds, deadline)
-        unrouted = reconnect(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")],
+        unrouted = reconnect(router, [c for c in conns if not leftToPour(c)],
                              log, deadline)
         log(f"layer lock: {len(locked)} block connections allowed onto the other layer, "
             f"{sum(1 for c in locked if not router.connected(c))} still unrouted")
     if unrouted and deadline:
-        unrouted = rescue(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")], log,
+        unrouted = rescue(router, [c for c in conns if not leftToPour(c)], log,
                           deadline)
     log(f"negotiation: {rounds} rounds, {len(unrouted)} unrouted: "
         + ", ".join(f"{c.net}:{c.a.ref}.{c.a.num}->{(c.b.ref + '.' + c.b.num) if c.b else 'plane'}"
@@ -209,7 +221,7 @@ def finishBoard(board, router, model, keepZones, conns, keepTracks=(), innerGnd=
     tracks, vias, stitching vias added, GND fanouts the pour needs."""
     ripCopper(board, keep=keepZones, keepTracks=keepTracks)
     nT, nV = writeRoutes(board, router)
-    if "GND" not in router.planeNets:
+    if "GND" not in router.planeNets and not router.groundPoured:
         fillZones(board)
         return nT, nV, 0, []
     planes = [(l, "GND", True) for l, kl in ((F, pcbnew.F_Cu), (B, pcbnew.B_Cu))
@@ -988,6 +1000,9 @@ def main():
             router.flowFloor[f["net"]] = max(router.flowFloor.get(f["net"], 0.0), float(f["minWidthMm"]))
     conns, block, bundles = plan(model, router, log, flows)
     router.allConns = conns
+    if router.groundPoured:
+        for c in conns:
+            c.soft = c.net == "GND"
     router.inputNets = {c.net for c in conns if c.input}
     total = len(conns)
     if args.route == "blocks":
@@ -1015,7 +1030,7 @@ def main():
         audit(router, log, "negotiation")
         # the finishing stages (pours, stitching, DRC, tidy) need the last part of the budget
         cleanup(router, log, deadline=t0 + args.minutes * 60 * 0.85)
-        reconnect(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")], log, deadline)
+        reconnect(router, [c for c in conns if not leftToPour(c)], log, deadline)
         skewRules = readSkewRules(os.path.join(srcDir, name + ".kicad_dru"))
 
         def skewBudget(net):
@@ -1104,7 +1119,7 @@ def main():
         board.Save(outBoard)
         log(f"thermals: {solid} GND pads switched to solid pour connection")
         drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
-    if "GND" in router.planeNets and not innerGnd and "GND" not in model.planes:
+    if ("GND" in router.planeNets or router.groundPoured) and not innerGnd and "GND" not in model.planes:
         # no inner ground plane: pour pieces that stitching joined only to each other float
         floating = floatingGround(board, keep=keepTracks)
         if floating:
