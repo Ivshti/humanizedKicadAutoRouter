@@ -613,10 +613,10 @@ def acrossAntennas(router, conns, unrouted, detour=1.8):
 
 def bgaFanout(router, board, model, log):
     """The BGA fanout a person lays before anything else: every ball inside a ball grid's
-    outer two rings whose net leaves the part (a signal or a supply that is not a plane)
-    gets a short track on its own layer to a via in the gap between it and three
-    neighbours, on the side away from the grid's centre (another gap when that one is
-    taken or too tight). The outer two rings leave on the balls' own layer. A ball that
+    outer two rings whose net leaves the part, or whose net is a plane (its via is then on
+    that plane: no pour reaches a ball inside the grid), gets a short track on its own
+    layer to a via in the gap between it and three neighbours, on the side away from the
+    grid's centre (another gap when that one is taken or too tight). The outer two rings leave on the balls' own layer. A ball that
     already has copper of its net (the designer's fanout) is left alone. The copper goes
     on the board as router copper an earlier run drew: fixed while routing, but push and
     shove may rip it like a route. Returns the uuids of what was laid."""
@@ -638,9 +638,11 @@ def bgaFanout(router, board, model, log):
             row = [(bx - x) * sx for bx, by in balls if abs(by - y) < 0.3 * pitch and (bx - x) * sx > 1e-3]
             col = [(by - y) * sy for bx, by in balls if abs(bx - x) < 0.3 * pitch and (by - y) * sy > 1e-3]
             return min(row, default=pitch) / 2, min(col, default=pitch) / 2
-        for pad in router.padsOfRef.get(ref, ()):
+        # signals pick their gaps first: a plane ball has its plane's fanout to fall back on
+        for pad in sorted(router.padsOfRef.get(ref, ()), key=lambda q: q.net in router.planeNets):
             net = pad.net
-            if not net or not pad.smd or net in router.planeNets or len(model.nets.get(net, ())) < 2:
+            plane = net in router.planeNets
+            if not net or not pad.smd or (not plane and len(model.nets.get(net, ())) < 2):
                 continue
             x, y = pad.center
             if min(x - x0, x1 - x, y - y0, y1 - y) < 1.5 * pitch:
@@ -656,7 +658,7 @@ def bgaFanout(router, board, model, log):
             for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
                 hx, hy = step(x, y, dx, dy)
                 v = (round(x + dx * hx, 4), round(y + dy * hy, 4))
-                if v in used:
+                if v in used or (plane and not router.onPlane(net, v)):
                     continue
                 via = router.viaItem(net, v, rule, 0)
                 trk = router.trackItem(net, layer, pad.center, v, w, rule.clearance, 0)
