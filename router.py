@@ -345,6 +345,10 @@ class Router:
                     sp.fixed[l, i0:i1, j0:j1][mask & (sp.fixed[l, i0:i1, j0:j1] == 0)] = HARD
         edge = Item(0, HARD, "edge", tuple(range(NLAYERS)), self.m.outline.boundary, 0.0)
         sp.add(edge)
+        for shape in self.m.edgeShapes:
+            # an outline that does not close still has edges (holes, cut-outs): fixed copper
+            # of no net at the edge clearance
+            sp.add(Item(0, HARD, "copper", tuple(range(NLAYERS)), shape, self.m.edgeClearance, tag="edge"))
         for shape, layers, net in self.m.copper:
             # copper text, logos and shapes: fixed copper every route must clear (a track
             # through a copper-layer label shorts to it)

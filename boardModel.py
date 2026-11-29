@@ -82,6 +82,7 @@ class Model:
     copper: list = field(default_factory=list)  # [(shape, layers, net)] copper that is not a pad or
                                  # a track: text, logos and shapes drawn on a copper layer
     outlineGuessed: bool = False  # no closed board outline: a box around the parts stands in
+    edgeShapes: list = field(default_factory=list)  # with a guessed outline: the Edge.Cuts shapes there are
 
 
 def polySetToShapely(sps, scale=NM):
@@ -196,7 +197,24 @@ def loadModel(board, proPath):
     model.copperLayers = board.GetCopperLayerCount()
     model.copper = copperDrawings(board)
     model.outlineGuessed = outlineGuessed
+    if outlineGuessed:
+        model.edgeShapes = edgeDrawings(board)
     return model
+
+
+def edgeDrawings(board):
+    """The Edge.Cuts shapes of a board whose outline does not close (cut-outs, holes, an
+    unfinished outline): each is still an edge that copper keeps the edge clearance from."""
+    out = []
+    for d in board.GetDrawings():
+        if d.GetLayer() != pcbnew.Edge_Cuts:
+            continue
+        sps = pcbnew.SHAPE_POLY_SET()
+        d.TransformShapeToPolygon(sps, pcbnew.Edge_Cuts, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+        shape = polySetToShapely(sps)
+        if shape is not None and not shape.is_empty:
+            out.append(shape)
+    return out
 
 
 def copperDrawings(board):
