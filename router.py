@@ -2970,12 +2970,11 @@ class Router:
 
     def escapeGauge(self, reachMm=1.0):
         """Before routing: per side of each fine-pitch row part (finePitchRows), how many of
-        its connected pins have a straight way out: a track at signal width from the pin's
-        outer end, reachMm past it along the pad's own axis, clear of every other net's
-        copper and of other parts' bodies. A side whose pins have no way out cannot escape
-        however long the routing runs. [(ref, pitch, {side: (free, total)})]."""
+        its connected pins have a straight way out: a track as thin as the pin's net may
+        neck from the pin's outer end, reachMm past it along the pad's own axis, clear of
+        every other net's copper and of other parts' bodies. A side whose pins have no way
+        out cannot escape however long the routing runs. [(ref, pitch, {side: (free, total)})]."""
         names = {(0, -1): "north", (1, 0): "east", (0, 1): "south", (-1, 0): "west"}
-        w = self.signalWidth()
         out = []
         for ref, pitch in self.finePitchRows():
             fp = self.m.footprints[ref]
@@ -2990,8 +2989,9 @@ class Router:
                 e0 = (p.center[0] + u[0] * half, p.center[1] + u[1] * half)
                 e1 = (e0[0] + u[0] * reachMm, e0[1] + u[1] * reachMm)
                 layer = p.layers[0]
-                lane = LineString([e0, e1]).buffer(w / 2, cap_style=2)
                 rule = self.rules[p.net]
+                w = rule.narrow
+                lane = LineString([e0, e1]).buffer(w / 2, cap_style=2)
                 free = not self.sp.violations(self.netId[p.net], (layer,), lane, rule.clearance,
                                               local=self.courtyardRules)
                 if free:
