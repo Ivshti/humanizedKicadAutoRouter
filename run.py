@@ -623,10 +623,11 @@ def bgaFanout(router, board, model, log):
     outer two rings whose net leaves the part, or whose net is a plane (its via is then on
     that plane: no pour reaches a ball inside the grid), gets a short track on its own
     layer to a via in the gap between it and three neighbours, on the side away from the
-    grid's centre (another gap when that one is taken or too tight). The outer two rings leave on the balls' own layer. A ball that
-    already has copper of its net (the designer's fanout) is left alone. The copper goes
-    on the board as router copper an earlier run drew: fixed while routing, but push and
-    shove may rip it like a route. Returns the uuids of what was laid."""
+    grid's centre (another gap when that one is taken or too tight). The outer two rings
+    leave on the balls' own layer. A ball that already has copper of its net (the
+    designer's fanout) is left alone. The copper goes on the board as router copper an
+    earlier run drew: fixed while routing, but push and shove may rip it like a route.
+    Returns the uuids of what was laid."""
     nets = board.GetNetsByName()
     tracks, vias, uuids, temp = [], [], set(), []
     for ref in sorted(model.footprints):
