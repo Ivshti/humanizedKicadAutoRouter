@@ -4,3 +4,4 @@ bench/data
 bench/runs/
 bench/boards/local.json
 bench/boards/local-*.json
+bench/frozen/
