@@ -289,7 +289,7 @@ class Router:
         if planeLayers is None:
             layers = defaultPlaneLayers(self.NL)
             if self.k.innerPlanes >= 0:
-                layers = layers[:self.k.innerPlanes]   # the rest carry signals (and are poured)
+                layers = layers[:self.k.innerPlanes]   # the rest carry signals
             planeLayers = {l: {self.gnd} for l in layers}
         self.planeLayers = planeLayers
         self.signalLayers = [l for l in PHYSICAL if l not in planeLayers]   # stack order
