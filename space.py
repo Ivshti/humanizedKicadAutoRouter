@@ -232,7 +232,8 @@ class Space:
         I1, J1 = min(i1 + r, self.H), min(j1 + r, self.W)
         src = self.fixed if fixedOnly else self.occ
         cap = self.capCells(need)
-        if cap is not None and cap <= MAX_CAP and i1 > i0 and j1 > j0:
+        if cap is not None and cap <= MAX_CAP and i1 > i0 and j1 > j0 and src.flags.c_contiguous \
+                and src.dtype == np.int16 and self.fine.flags.c_contiguous and self.fine.dtype == bool:
             # the capped case, in one pass in the kernel (the same numbers as below)
             out = np.empty((i1 - i0, j1 - j0), np.float32)
             ownNets = np.array(own, np.int16)

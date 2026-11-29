@@ -158,14 +158,17 @@ static inline float octile(int x, int y, int x0, int y0, int x1, int y1) {
 }
 
 // Search state per cell, kept between calls: a cell belongs to the current search only if its
-// stamp is the search's number, so starting a search costs nothing per window cell.
-typedef struct { float g; int32_t par; uint32_t stamp; int8_t dir; uint8_t closed; } Node;
+// tag carries the search's number, so starting a search costs nothing per window cell.
+// tag: search number << 5 | closed << 4 | direction arrived in (0..7, 8 = none).
+typedef struct { float g; int32_t par; uint32_t tag; } Node;
+#define TAG_CLOSED 16u
+#define MAX_SEARCH_NO ((1u << 27) - 1)
 
 static Node *nodes = NULL;
 static int64_t nodeCap = 0;
 static uint32_t searchNo = 0;
 // a buffer larger than this many cells (a near-whole-board window) is given back after the call
-#define KEEP_NODES ((int64_t)24 << 20)
+#define KEEP_NODES ((int64_t)16 << 20)
 
 static int nodesFor(int64_t n) {
   if (n > nodeCap) {
@@ -175,7 +178,7 @@ static int nodesFor(int64_t n) {
     searchNo = 0;
     if (!nodes) return 0;
   }
-  if (++searchNo == 0) {  // the counter wrapped: every old stamp must go
+  if (++searchNo > MAX_SEARCH_NO) {  // the counter wrapped: every old tag must go
     memset(nodes, 0, (size_t)nodeCap * sizeof(Node));
     searchNo = 1;
   }
@@ -190,13 +193,141 @@ static void nodesDone(void) {
   }
 }
 
+// A lower bound on what is left to pay from each tile of TILE x TILE cells to the targets,
+// that knows about walls and about where cells are cheap.
+// Take any path and cut it every TILE steps. A piece stays within the 3 x 3 tiles around
+// the tile it starts in, so it costs at least TILE times the cheapest free cell of those nine
+// (lowC); and the tile it ends in is one of the nine. So the cost left from a tile is at least
+// the shortest way over the tile grid to a tile next to the targets, paying TILE * lowC of
+// the tile left at each move. A layer change inside a piece is a move to the same tile on
+// the other layer at the cheapest via cost, allowed where the nine tiles hold a via site.
+// Nothing on a path is cheaper than this bound says (turns and a layer's off-axis cost are
+// left out, and a diagonal counts as one step), so a search that uses it as its estimate
+// keeps what the octile estimate promised; it is the larger of the two wherever copper is in
+// the way or the cheap cells are far off.
+// lowC and left: layers x th x tw. Returns 0 if out of memory.
+#define TILE 8
+#define FAR_LEFT 1e30f
+int leftBound(int L, int H, int W, const float *cost, const uint8_t *viaok, float viaCost,
+               float viaCostFar, const uint8_t *target, float *lowC, float *left) {
+  const int th = (H + TILE - 1) / TILE, tw = (W + TILE - 1) / TILE;
+  const int64_t tp = (int64_t)th * tw, plane = (int64_t)H * W;
+  float *tileC = (float *)malloc((size_t)(L * tp) * sizeof(float));   // cheapest free cell of the tile
+  float *via = (float *)malloc((size_t)tp * 2 * sizeof(float));       // cheapest via: tile, then nine tiles
+  uint8_t *goal = (uint8_t *)calloc((size_t)tp, 1);
+  Heap h = {0};
+  if (!tileC || !via || !goal) { free(tileC); free(via); free(goal); return 0; }
+  for (int64_t i = 0; i < L * tp; i++) { tileC[i] = FAR_LEFT; left[i] = FAR_LEFT; lowC[i] = FAR_LEFT; }
+  for (int64_t i = 0; i < tp; i++) via[i] = FAR_LEFT;
+  for (int l = 0; l < L; l++)
+    for (int y = 0; y < H; y++) {
+      const float *c = cost + l * plane + (int64_t)y * W;
+      const uint8_t *t = target + l * plane + (int64_t)y * W;
+      float *tc = tileC + l * tp + (int64_t)(y / TILE) * tw;
+      uint8_t *g = goal + (int64_t)(y / TILE) * tw;
+      for (int x = 0; x < W; x++) {
+        const float v = c[x];
+        if (v >= 0 && v < tc[x / TILE]) tc[x / TILE] = v;
+        if (t[x]) g[x / TILE] = 1;
+      }
+    }
+  for (int y = 0; y < H; y++) {
+    const uint8_t *v = viaok + (int64_t)y * W;
+    float *tv = via + (int64_t)(y / TILE) * tw;
+    for (int x = 0; x < W; x++)
+      if (v[x]) {
+        const float vc = v[x] == 2 ? viaCostFar : viaCost;
+        if (vc < tv[x / TILE]) tv[x / TILE] = vc;
+      }
+  }
+  float *via9 = via + tp;
+  for (int ty = 0; ty < th; ty++)
+    for (int tx = 0; tx < tw; tx++) {
+      float v = FAR_LEFT;
+      int g = 0;
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+          const int y = ty + dy, x = tx + dx;
+          if (y < 0 || x < 0 || y >= th || x >= tw) continue;
+          if (via[(int64_t)y * tw + x] < v) v = via[(int64_t)y * tw + x];
+          g |= goal[(int64_t)y * tw + x] & 1;
+          for (int l = 0; l < L; l++) {
+            float *lc = lowC + l * tp + (int64_t)ty * tw + tx;
+            const float c = tileC[l * tp + (int64_t)y * tw + x];
+            if (c < *lc) *lc = c;
+          }
+        }
+      via9[(int64_t)ty * tw + tx] = v;
+      if (g) {
+        goal[(int64_t)ty * tw + tx] |= 2;
+        for (int l = 0; l < L; l++) {
+          left[l * tp + (int64_t)ty * tw + tx] = 0;
+          heapPush(&h, 0, (int32_t)(l * tp + (int64_t)ty * tw + tx));
+        }
+      }
+    }
+  while (h.len > 0) {
+    const HeapItem it = heapPop(&h);
+    const int32_t n = it.n;
+    if (it.f > left[n]) continue;
+    const int l = (int)(n / tp);
+    const int t = (int)(n - l * tp), ty = t / tw, tx = t - ty * tw;
+    // every tile that could have moved here: its eight neighbours on this layer ...
+    for (int dy = -1; dy <= 1; dy++)
+      for (int dx = -1; dx <= 1; dx++) {
+        const int y = ty + dy, x = tx + dx;
+        if ((!dy && !dx) || y < 0 || x < 0 || y >= th || x >= tw) continue;
+        const int64_t m = l * tp + (int64_t)y * tw + x;
+        if (tileC[m] >= FAR_LEFT) continue;   // no free cell in it: nothing starts there
+        const float v = it.f + TILE * lowC[m];
+        if (v < left[m]) { left[m] = v; heapPush(&h, v, (int32_t)m); }
+      }
+    // ... and the same tile on the other layers, by a via
+    if (via9[t] < FAR_LEFT)
+      for (int k = 0; k < L; k++) {
+        const int64_t m = k * tp + t;
+        if (k == l || lowC[m] >= FAR_LEFT) continue;
+        const float v = it.f + via9[t];
+        if (v < left[m]) { left[m] = v; heapPush(&h, v, (int32_t)m); }
+      }
+  }
+  free(tileC); free(via); free(goal); free(h.a);
+  return 1;
+}
+
+// The bound for one cell: its tile's, or a neighbouring tile's plus the way to that tile at
+// the cheapest cost around here, whichever is lowest (so it falls steadily across a tile
+// instead of in steps at tile edges).
+static inline float leftAt(const float *left, const float *lowC, int th, int tw, int l, int x, int y) {
+  const int tx = x / TILE, ty = y / TILE, ox = x - tx * TILE, oy = y - ty * TILE;
+  const int64_t base = (int64_t)l * th * tw;
+  const float c = lowC[base + (int64_t)ty * tw + tx];
+  float best = left[base + (int64_t)ty * tw + tx];
+  for (int dy = -1; dy <= 1; dy++) {
+    const int yy = ty + dy;
+    if (yy < 0 || yy >= th) continue;
+    const int ny = dy < 0 ? oy + 1 : dy > 0 ? TILE - oy : 0;
+    for (int dx = -1; dx <= 1; dx++) {
+      const int xx = tx + dx;
+      if ((!dy && !dx) || xx < 0 || xx >= tw) continue;
+      const int nx = dx < 0 ? ox + 1 : dx > 0 ? TILE - ox : 0;
+      const float v = left[base + (int64_t)yy * tw + xx] + c * (float)(nx > ny ? nx : ny);
+      if (v < best) best = v;
+    }
+  }
+  return best;
+}
+
 // Returns path length written to outPath (source first); 0 = no path; -1 = outPath too small;
 // -2 = out of memory. If the route ends in a terminal via, the last entry is -1.
-int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float viaCost,
-          const uint8_t *target, const uint8_t *tvia, const int32_t *src, int nsrc,
-          float turn45, float turn90, float hweight, int tx0, int ty0, int tx1, int ty1,
-          int32_t *outPath, int maxPath, int64_t maxExpand, int64_t *expandedOut,
-          const float *dirCost, float viaCostFar, const float *layerDir) {
+// left, lowC (optional, from leftBound): the estimate of what is left from a cell is the
+// larger of hweight * octile distance and that bound.
+int astarBounded(int L, int H, int W, const float *cost, const uint8_t *viaok, float viaCost,
+                 const uint8_t *target, const uint8_t *tvia, const int32_t *src, int nsrc,
+                 float turn45, float turn90, float hweight, int tx0, int ty0, int tx1, int ty1,
+                 int32_t *outPath, int maxPath, int64_t maxExpand, int64_t *expandedOut,
+                 const float *dirCost, float viaCostFar, const float *layerDir,
+                 const float *left, const float *lowC) {
   const int64_t plane = (int64_t)H * W;
   const int64_t N = plane * L;
   const int32_t TERM = (int32_t)N;  // pseudo node: terminal via
@@ -205,17 +336,18 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
   const uint32_t no = searchNo;
   openReset();
   const int useH = tvia == NULL;
+  const int th = (H + TILE - 1) / TILE, tw = (W + TILE - 1) / TILE;
+#define EST(l_, x_, y_, o_) \
+  (left ? fmaxf(hweight * (o_), leftAt(left, lowC, th, tw, (l_), (x_), (y_))) : hweight * (o_))
   const int64_t off[8] = {1, W + 1, W, W - 1, -1, -W - 1, -W, -W + 1};
   for (int i = 0; i < nsrc; i++) {
     int32_t n = src[i];
     if (n < 0 || n >= N || cost[n] < 0) continue;
     nd[n].g = 0;
     nd[n].par = -1;
-    nd[n].dir = 8;
-    nd[n].closed = 0;
-    nd[n].stamp = no;
+    nd[n].tag = no << 5 | 8;
     int yx = (int)(n % plane), y = yx / W, x = yx % W;
-    openPush(useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0, n);
+    openPush(useH ? EST((int)(n / plane), x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0, n);
   }
   int32_t end = -1;
   int64_t expanded = 0;
@@ -223,14 +355,14 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
   while (openPop(&it)) {
     int32_t n = it.n;
     Node *cur = nd + n;  // on the heap, so of this search
-    if (cur->closed) continue;
-    cur->closed = 1;
+    if (cur->tag & TAG_CLOSED) continue;
+    cur->tag |= TAG_CLOSED;
     if (n == TERM || target[n]) { end = n; break; }
     if (++expanded > maxExpand) break;
     int l = (int)(n / plane);
     int yx = (int)(n - l * plane), y = yx / W, x = yx - y * W;
     float gn = cur->g, cn = cost[n];
-    int dn = cur->dir;
+    int dn = (int)(cur->tag & 15);
     for (int d = 0; d < 8; d++) {
       float tc = 0;
       if (dn < 8) {
@@ -245,8 +377,8 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
       float c = cost[m];
       if (c < 0) continue;
       Node *o = nd + m;
-      const int seen = o->stamp == no;
-      if (seen && o->closed) continue;
+      const int seen = o->tag >> 5 == no;
+      if (seen && o->tag & TAG_CLOSED) continue;
       float step = (d & 1) ? 1.41421356f : 1.0f;
       float ng = gn + step * 0.5f * (c + cn) + tc;
       if (dirCost) ng += dirCost[(int64_t)m * 4 + (d & 3)];
@@ -254,10 +386,8 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
       if (!seen || ng < o->g) {
         o->g = ng;
         o->par = n;
-        o->dir = (int8_t)d;
-        o->closed = 0;
-        o->stamp = no;
-        openPush(ng + (useH ? hweight * octile(nx, ny, tx0, ty0, tx1, ty1) : 0), m);
+        o->tag = no << 5 | (uint32_t)d;
+        openPush(ng + (useH ? EST(l, nx, ny, octile(nx, ny, tx0, ty0, tx1, ty1)) : 0), m);
       }
     }
     if (viaok[yx]) {
@@ -267,26 +397,23 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
         int32_t m = (int32_t)(k * plane + yx);
         if (cost[m] < 0) continue;
         Node *o = nd + m;
-        const int seen = o->stamp == no;
-        if (seen && o->closed) continue;
+        const int seen = o->tag >> 5 == no;
+        if (seen && o->tag & TAG_CLOSED) continue;
         float ng = gn + vc;
         if (!seen || ng < o->g) {
           o->g = ng;
           o->par = n;
-          o->dir = 8;
-          o->closed = 0;
-          o->stamp = no;
-          openPush(ng + (useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0), m);
+          o->tag = no << 5 | 8;
+          openPush(ng + (useH ? EST(k, x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0), m);
         }
       }
       if (tvia && tvia[yx]) {
         Node *o = nd + TERM;
         float ng = gn + vc;
-        if (o->stamp != no || ng < o->g) {
+        if (o->tag >> 5 != no || ng < o->g) {
           o->g = ng;
           o->par = n;
-          o->closed = 0;
-          o->stamp = no;
+          o->tag = no << 5 | 8;
           openPush(ng, TERM);
         }
       }
@@ -311,6 +438,17 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
   nodesDone();
   openReset();
   return len;
+}
+#undef EST
+
+int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float viaCost,
+          const uint8_t *target, const uint8_t *tvia, const int32_t *src, int nsrc,
+          float turn45, float turn90, float hweight, int tx0, int ty0, int tx1, int ty1,
+          int32_t *outPath, int maxPath, int64_t maxExpand, int64_t *expandedOut,
+          const float *dirCost, float viaCostFar, const float *layerDir) {
+  return astarBounded(L, H, W, cost, viaok, viaCost, target, tvia, src, nsrc, turn45, turn90, hweight,
+                      tx0, ty0, tx1, ty1, outPath, maxPath, maxExpand, expandedOut, dirCost, viaCostFar,
+                      layerDir, NULL, NULL);
 }
 
 // Exact Euclidean distance transform (Felzenszwalb & Huttenlocher), squared, in cells.
@@ -371,6 +509,7 @@ void edt2d(const uint8_t *feat, int H, int W, float *out) {
 // 8 the target flood ran out; 16 it reached an open edge; 32 gave up at maxVisit (the other
 // flags then say nothing). -2 = out of memory.
 static int32_t *ring = NULL;
+static uint8_t *reached = NULL;
 static int64_t ringCap = 0;
 
 int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const uint8_t *tvia,
@@ -378,36 +517,38 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
           int64_t maxVisit, int64_t *visitedOut) {
   const int64_t plane = (int64_t)H * W;
   const int64_t N = plane * L;
-  if (!nodesFor(N + 1)) return -2;
-  const uint32_t no[2] = {searchNo, 0};
-  if (++searchNo == 0) {
-    memset(nodes, 0, (size_t)nodeCap * sizeof(Node));
-    searchNo = 1;
-  }
-  const uint32_t noT = searchNo;
   if (N > ringCap) {
     free(ring);
+    free(reached);
     ring = (int32_t *)malloc((size_t)N * sizeof(int32_t));
-    ringCap = ring ? N : 0;
-    if (!ring) return -2;
+    reached = (uint8_t *)malloc((size_t)N);
+    ringCap = ring && reached ? N : 0;
+    if (!ringCap) {
+      free(ring);
+      free(reached);
+      ring = NULL;
+      reached = NULL;
+      return -2;
+    }
   }
-  Node *const nd = nodes;
-  const uint32_t mark[2] = {no[0], noT};
+  memset(reached, 0, (size_t)N);  // a byte per cell: 0 not reached, 1 from the source, 2 from the target
+  uint8_t *const nd = reached;
+  const uint8_t mark[2] = {1, 2};
   // the source's queue grows up from the start of `ring`, the target's down from its end:
   // a cell is queued at most once, so they never run into each other
   int64_t head[2] = {0, N - 1}, tail[2] = {0, N - 1};
   for (int i = 0; i < nsrc; i++) {
     int32_t n = src[i];
-    if (n < 0 || n >= N || cost[n] < 0 || nd[n].stamp == mark[0]) continue;
-    nd[n].stamp = mark[0];
+    if (n < 0 || n >= N || cost[n] < 0 || nd[n] == mark[0]) continue;
+    nd[n] = mark[0];
     ring[tail[0]++] = n;
   }
   int met = 0;
   for (int i = 0; i < ndst && !met; i++) {
     int32_t n = dst[i];
-    if (n < 0 || n >= N || cost[n] < 0 || nd[n].stamp == mark[1]) continue;
-    if (nd[n].stamp == mark[0]) { met = 1; break; }
-    nd[n].stamp = mark[1];
+    if (n < 0 || n >= N || cost[n] < 0 || nd[n] == mark[1]) continue;
+    if (nd[n] == mark[0]) { met = 1; break; }
+    nd[n] = mark[1];
     ring[tail[1]--] = n;
   }
   const int64_t off[8] = {1, W + 1, W, W - 1, -1, -W - 1, -W, -W + 1};
@@ -426,7 +567,7 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
         continue;  // a side that has reached an open edge proves nothing once the other has run out
       }
       progressed = 1;
-      const uint32_t mine = mark[s], theirs = mark[1 - s];
+      const uint8_t mine = mark[s], theirs = mark[1 - s];
       for (int64_t q = head[s]; q != end && !met; q += stepQ) {
         const int32_t n = ring[q];
         visited++;
@@ -440,10 +581,10 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
           if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
           const int32_t m = (int32_t)(n + off[d]);
           if (cost[m] < 0) continue;
-          const uint32_t st = nd[m].stamp;
+          const uint8_t st = nd[m];
           if (st == mine) continue;
           if (st == theirs) { met = 1; break; }
-          nd[m].stamp = mine;
+          nd[m] = mine;
           ring[tail[s]] = m;
           tail[s] += stepQ;
         }
@@ -453,10 +594,10 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
             if (k == l) continue;
             const int32_t m = (int32_t)(k * plane + yx);
             if (cost[m] < 0) continue;
-            const uint32_t st = nd[m].stamp;
+            const uint8_t st = nd[m];
             if (st == mine) continue;
             if (st == theirs) { met = 1; break; }
-            nd[m].stamp = mine;
+            nd[m] = mine;
             ring[tail[s]] = m;
             tail[s] += stepQ;
           }
@@ -474,10 +615,11 @@ int reach(int L, int H, int W, const float *cost, const uint8_t *viaok, const ui
   if (visitedOut) *visitedOut = visited;
   if (ringCap > KEEP_NODES) {
     free(ring);
+    free(reached);
     ring = NULL;
+    reached = NULL;
     ringCap = 0;
   }
-  nodesDone();
   if (met) return 1;
   if (gaveUp) return 32;
   return (done[0] ? 2 : 0) | (border[0] ? 4 : 0) | (done[1] ? 8 : 0) | (border[1] ? 16 : 0);

@@ -77,6 +77,7 @@ class Knobs:
     ampMargin: float = 1.08
     hweight: float = 1.15
     minHeuristic: float = 0.3    # floor on the estimate's scale (search speed vs. optimality)
+    wallAwareEstimate: bool = True  # the search's estimate also knows the copper in the way
     negotiatePenalty: float = 6.0
     corridorTileMm: float = 2.0
     corridorOut: float = 3.0     # bundle members pay this much more outside their corridor
@@ -567,14 +568,14 @@ class Router:
             inside = None
             if conn.corridor is not None and l in (F, B):
                 inside = u8(self.corridors.fine(conn.corridor, 0 if l == F else 1, win))
-            body = None if plane else self.bodyKeep[l, i0:i1, j0:j1]
-            thermal = None if plane else self.thermalCost[l, i0:i1, j0:j1]
+            body = None if plane else self.boardRaster(self.bodyKeep, bool)[l, i0:i1, j0:j1]
+            thermal = None if plane else self.boardRaster(self.thermalCost, np.float32)[l, i0:i1, j0:j1]
             # everything a cell's cost is made of, in one pass (see layerCost in astar.c)
             self.kernel.layerCost(
                 h, w, dAll.ctypes.data, ptr(dFix), rW, rN, ptr(neck),
-                sp.trackKeep[l, i0:i1, j0:j1].ctypes.data, sp.W, ptr(frontNear),
+                self.boardRaster(sp.trackKeep, bool)[l, i0:i1, j0:j1].ctypes.data, sp.W, ptr(frontNear),
                 ptr(body), sp.W, escape.ctypes.data, ptr(thermal), sp.W, int(hard), ptr(nearPad),
-                mult, self.hist[l, i0:i1, j0:j1].ctypes.data, sp.W,
+                mult, self.boardRaster(self.hist, np.float32)[l, i0:i1, j0:j1].ctypes.data, sp.W,
                 ptr(hug[0][li]) if hug is not None else None, ptr(hug[1][li]) if hug is not None else None,
                 k.attractMult, k.hugMult, ptr(pair[0][li]) if pair is not None else None, k.pairMult,
                 ptr(inside), k.corridorOut, 1.0 + k.negotiatePenalty, cost[li].ctypes.data, wideOk[li].ctypes.data)
@@ -632,6 +633,14 @@ class Router:
             ys, xs = sp.cellCenters(win)
             viaok[(xs - p[0]) ** 2 + (ys - p[1]) ** 2 < r * r] = 0
         return cost, viaok, wideOk, None
+
+    def boardRaster(self, a, dtype):
+        """`a` as the kernel reads it (by address, a row every board width): refuses an array
+        that is laid out any other way rather than let the kernel read the wrong cells."""
+        if a.dtype != dtype or not a.flags.c_contiguous or a.shape[-2:] != (self.sp.H, self.sp.W):
+            raise TypeError(f"board raster must be C-contiguous {np.dtype(dtype)} (..., {self.sp.H}, {self.sp.W}); "
+                            f"got {a.dtype} {a.shape} contiguous={a.flags.c_contiguous}")
+        return a
 
     def pairBand(self, conn, rule, win, layers):
         """For a differential pair net whose partner is already routed: cells at the pair
@@ -909,7 +918,17 @@ class Router:
         hweight = k.hweight * max(min(1.0, cheapest if cheapest > 0 else 1.0), k.minHeuristic)
         layerDir = self.layerDir(layers) if conn.kind in ("sig", "pwr") else None
         t0 = time.perf_counter()
-        n = self.kernel.astar(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, ctypes.c_float(vCost),
+        left = lowC = None
+        if k.wallAwareEstimate and not toPlane:
+            # what is left to pay from each 8 x 8 tile, knowing the copper in the way (leftBound
+            # in astar.c): the search stops fanning out where the straight line is walled off
+            lowC = np.empty((Ls, (h + 7) // 8, (w + 7) // 8), np.float32)
+            left = np.empty_like(lowC)
+            if not self.kernel.leftBound(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, vCost,
+                                         vCost * k.farViaMult, tgt.ctypes.data, lowC.ctypes.data,
+                                         left.ctypes.data):
+                raise MemoryError(f"leftBound: no memory for a {cost.shape} window")
+        n = self.kernel.astarBounded(Ls, h, w, cost.ctypes.data, viaok.ctypes.data, ctypes.c_float(vCost),
                               tgt.ctypes.data, tvia.ctypes.data if tvia is not None else None,
                               srcIdx.ctypes.data, len(srcIdx), ctypes.c_float(k.turn45Mm / k.grid),
                               ctypes.c_float(k.turn90Mm / k.grid),
@@ -917,7 +936,9 @@ class Router:
                               tx0, ty0, tx1, ty1, outPath.ctypes.data, len(outPath),
                               ctypes.c_int64(k.maxExpand), ctypes.byref(expanded), None,
                               ctypes.c_float(vCost * k.farViaMult),
-                              layerDir.ctypes.data if layerDir is not None else None)
+                              layerDir.ctypes.data if layerDir is not None else None,
+                              left.ctypes.data if left is not None else None,
+                              lowC.ctypes.data if lowC is not None else None)
         self.stats["searches"] += 1
         self.stats["searchS"] += time.perf_counter() - t0
         if n <= 0:
