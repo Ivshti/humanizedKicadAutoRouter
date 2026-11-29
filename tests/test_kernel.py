@@ -49,6 +49,93 @@ def boxed(H=40, W=60):
     return cost, np.zeros((H, W), np.uint8)
 
 
+def checkForeignDist(rng):
+    """The kernel's capped distance to foreign copper against the full transform."""
+    from shapely.geometry import box
+    from space import Space
+    sp = Space(box(0, 0, 9, 7), 0.025, 0.02, 0.3, 0.2)
+    n = sp.occ.shape[0]
+    for l in range(n):
+        sp.occ[l] = np.where(rng.random((sp.H, sp.W)) < 0.002, rng.integers(-1, 6, (sp.H, sp.W)), 0)
+        sp.fixed[l] = np.where(rng.random((sp.H, sp.W)) < 0.5, sp.occ[l], 0)
+        sp.fine[l] = rng.random((sp.H, sp.W)) < 0.3
+    good = True
+    for win in ((40, 30, 200, 260), (0, 0, 90, 50), (sp.H - 70, sp.W - 120, sp.H, sp.W), (10, 10, 11, 300)):
+        for layer in (0, n - 1, None):
+            for only in (None, "fine", "coarse"):
+                for nets in (None, (2, 4), (-1,), (1, 2, 3)):
+                    for fixedOnly in (False, True):
+                        kw = dict(fixedOnly=fixedOnly, nets=nets, only=only)
+                        full = sp.foreignDist(3, layer, win, **kw)
+                        capped = sp.foreignDist(3, layer, win, need=0.4, **kw)
+                        close = full <= 0.4
+                        good &= full.shape == capped.shape and np.array_equal(full[close], capped[close]) \
+                            and bool((capped[~close] > 0.4).all())
+    check("distance to foreign copper: the capped kernel pass equals the full transform up to what is needed", good)
+
+
+def checkLayerCost(rng):
+    """The kernel's one-pass layer cost against the same thing spelled out in numpy."""
+    h, w, W = 70, 90, 130
+    f32 = lambda a: np.ascontiguousarray(a, np.float32)
+    mask = lambda p: np.ascontiguousarray(rng.random((h, w)) < p)
+    board = lambda p: np.ascontiguousarray(rng.random((h + 5, W)) < p)
+    good = True
+    for case in range(40):
+        dAll, dFix = f32(rng.random((h, w)) * 0.6), f32(rng.random((h, w)) * 0.6)
+        neck, front, escape, nearPad = mask(0.2), mask(0.1), mask(0.3), mask(0.2)
+        own, other, pair, inside = mask(0.2), mask(0.3), mask(0.1), mask(0.6)
+        trackKeep, bodyKeep = board(0.1), board(0.2)
+        hist = f32(np.where(rng.random((h + 5, W)) < 0.3, rng.random((h + 5, W)) * 3, 0))
+        thermal = f32(np.where(rng.random((h + 5, W)) < 0.2, 2.0, 0))
+        use = lambda: rng.random() < 0.5
+        negotiate, plane, hard = use(), use(), use()
+        useNeck, useFront, useHug, usePair, useInside = use(), use(), use(), use(), use()
+        rW, rN, mult, soft = 0.32, 0.22, [1.0, 2.5][case % 2], 1.0 + 4.0 * 1.3 ** (case % 5)
+        tk, bk, hi, th = trackKeep[2:2 + h, 7:7 + w], bodyKeep[2:2 + h, 7:7 + w], hist[2:2 + h, 7:7 + w], thermal[2:2 + h, 7:7 + w]
+        # the reference
+        nz = neck if useNeck else np.zeros((h, w), bool)
+        wide = dAll >= rW
+        ok = wide | (nz & (dAll >= rN))
+        softCells = None
+        if negotiate:
+            okFix = (dFix >= rW) | (nz & (dFix >= rN))
+            softCells = okFix & ~ok
+            ok = okFix
+            wide = dFix >= rW
+        ok &= ~tk
+        if useFront:
+            ok &= ~front
+        if not plane:
+            ok &= ~(bk & ~escape)
+            if hard:
+                ok &= ~(th > 0) | nearPad
+        c = np.full((h, w), mult, np.float32)
+        c += hi
+        if not plane:
+            c += th
+        if useHug:
+            c[own] *= 0.55
+            c[other & ~own] *= 0.8
+        if usePair:
+            c[pair] *= 0.3
+        if useInside:
+            c[~inside & ~escape] *= 3.0
+        if softCells is not None:
+            c[softCells] *= soft
+        c[~ok] = -1
+        # the kernel
+        cost, wideOk = np.empty((h, w), np.float32), np.empty((h, w), bool)
+        p = lambda a, on=True: a.ctypes.data if on else None
+        native.kernel.layerCost(
+            h, w, p(dAll), p(dFix, negotiate), rW, rN, p(neck, useNeck), tk.ctypes.data, W, p(front, useFront),
+            p(bk, not plane), W, p(escape), p(th, not plane), W, int(hard and not plane), p(nearPad, hard and not plane),
+            mult, hi.ctypes.data, W, p(own, useHug), p(other, useHug), 0.55, 0.8, p(pair, usePair), 0.3,
+            p(inside, useInside), 3.0, soft, cost.ctypes.data, wideOk.ctypes.data)
+        good &= np.array_equal(c, cost) and np.array_equal(wide, wideOk)
+    check("a layer's cost raster: the kernel's one pass equals the numpy reference, bit for bit", good)
+
+
 def main():
     cost, via = boxed()
     f = reach(cost, via, [(0, 10, 10)], [(0, 30, 40)])
@@ -118,9 +205,11 @@ def main():
         good &= np.array_equal(full[close], capped[close]) and bool((capped[~close] > cap).all())
         good &= np.array_equal(full[close], near[close]) and bool((near[~close] > cap).all())
     check("the capped distance transforms equal the full one up to the cap, and read further beyond it", good)
+    checkForeignDist(rng)
+    checkLayerCost(rng)
     if FAILS:
         sys.exit(f"FAILED: {FAILS}")
-    print("PASS: flood and capped distance transform")
+    print("PASS: flood, capped distance transforms and cost raster")
 
 
 if __name__ == "__main__":
