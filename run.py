@@ -524,10 +524,12 @@ def fixStarvedThermals(board, drc):
 
 
 def floatingGround(board, keep=frozenset(), net="GND"):
-    """With no inner ground plane, a stitching via joins a top and a bottom piece of pour
-    and nothing else: a group of pour pieces, vias and tracks that reaches no pad of the
-    net floats, and KiCad lists it unconnected. Returns that copper (vias and tracks not in
-    `keep`, the designer's)."""
+    """Ground copper that reaches no pad of the net: a stitching via that joins a top and a
+    bottom piece of pour and nothing else (no inner plane), or a via that lands on a piece
+    of inner plane sealed off by thermal reliefs round a field of through-hole pads. A group
+    of pour and plane pieces, vias and tracks that reaches no pad of the net floats, and
+    KiCad lists it unconnected. Returns that copper (vias and tracks not in `keep`, the
+    designer's)."""
     NMM = 1e6
     parent = {}
 
@@ -540,7 +542,7 @@ def floatingGround(board, keep=frozenset(), net="GND"):
 
     def union(a, b):
         parent[find(a)] = find(b)
-    outer = {pcbnew.F_Cu: F, pcbnew.B_Cu: B}
+    outer = {kl: l for l, kl in KICAD_LAYERS.items()}   # every copper layer, inner planes too
     pieces = []   # (key, layer, shape)
     for z in board.Zones():
         if z.GetIsRuleArea() or z.GetNetname() != net:
@@ -556,7 +558,7 @@ def floatingGround(board, keep=frozenset(), net="GND"):
             continue
         if t.GetClass() == "PCB_VIA":
             g = Point(t.GetPosition().x / NMM, t.GetPosition().y / NMM).buffer(t.GetWidth(pcbnew.F_Cu) / NMM / 2)
-            copper.append((("item", t.m_Uuid.AsString()), (F, B), g, t))
+            copper.append((("item", t.m_Uuid.AsString()), tuple(l for kl, l in outer.items() if t.IsOnLayer(kl)), g, t))
         elif t.GetLayer() in outer:
             a, b = t.GetStart(), t.GetEnd()
             g = LineString([(a.x / NMM, a.y / NMM), (b.x / NMM, b.y / NMM)]).buffer(t.GetWidth() / NMM / 2)
@@ -1532,8 +1534,9 @@ def main():
         board.Save(outBoard)
         log(f"thermals: {solid} GND pads switched to solid pour connection")
         drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
-    if ("GND" in router.planeNets or router.groundPoured) and not innerGnd and "GND" not in model.planes:
-        # no inner ground plane: pour pieces that stitching joined only to each other float
+    if "GND" in router.planeNets or router.groundPoured:
+        # pour pieces that stitching joined only to each other, and vias on pieces of plane
+        # sealed off by thermal reliefs, float
         floating = floatingGround(board, keep=keepTracks)
         if floating:
             before = len(drc["unconnected_items"])
