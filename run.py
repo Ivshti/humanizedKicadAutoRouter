@@ -762,13 +762,22 @@ def cutOffGndPads(board, router, net="GND"):
 GUARD_MM = 0.4   # tracks of the routes that walled a pad's pour in keep this far off it
 
 
-def guardPours(board, router, conns, log):
+GUARD_S = 30.0   # the most one walled-off pad's re-lay may take
+STRANDED_S = 120.0   # the most one round of fanning stranded GND pads out may take
+
+
+def guardPours(board, router, conns, log, deadline=None):
     """Routes of this run that walled a GND pad's piece of pour off from every via are laid
     again with their tracks kept GUARD_MM off that piece, so it can join the rest of the
     pour or take a via. Kept only if every connection they held is joined again; returns
-    how many pads were freed."""
+    how many pads were freed. Each pad's re-lay takes at most GUARD_S, and none starts past
+    the deadline (the stranded-pad fanout after it still joins such a pad to the plane)."""
     freed = 0
+    late = []
     for pad, layer, piece in cutOffGndPads(board, router):
+        if deadline and time.perf_counter() > deadline:
+            late.append(f"{pad.ref}.{pad.num}")
+            continue
         culprits = sorted({o.route for o in router.sp.query([layer], piece.buffer(0.5).bounds)
                            if o.kind == "track" and o.route in router.routes and o.net != router.netId[pad.net]
                            and o.geom.distance(piece) < o.clearance + 0.05})
@@ -780,7 +789,7 @@ def guardPours(board, router, conns, log):
         ripped = []
         for rid in culprits:
             router.rip(rid, ripped)
-        negotiate(router, list(ripped), log, maxRounds=10)
+        negotiate(router, list(ripped), log, maxRounds=10, deadline=time.perf_counter() + GUARD_S)
         nets = ", ".join(sorted({c.net for c in ripped}))
         if all(router.connected(c) for c in ripped):
             router.commitTxn()
@@ -791,6 +800,8 @@ def guardPours(board, router, conns, log):
             router.commitTxn()
             router.dropKeep(keep)
             log(f"pour: {pad.ref}.{pad.num} has its pour walled off and {nets} cannot go round it")
+    if late:
+        log(f"pour: out of time to lay routes round {len(late)} walled-off pads: {', '.join(late)}")
     return freed
 
 
@@ -1483,7 +1494,7 @@ def main():
     drc = runDrc(outBoard, os.path.join(args.out, "drc.json"))
     for _ in range(2):
         # a route of ours that walled a GND pad's pour off from every via goes round it
-        freed = guardPours(board, router, conns, log) if "GND" in router.planeNets else 0
+        freed = guardPours(board, router, conns, log, deadline) if "GND" in router.planeNets else 0
         mark = router.nextRid
         # GND pads whose piece of pour ended up cut off: fan them out to the plane after
         # all, pushing other routes aside, and write the board again
@@ -1513,7 +1524,8 @@ def main():
         if not stranded and not repaired and not solid and not freed:
             break
         if stranded:
-            negotiate(router, list(stranded), log, maxRounds=10, winPads=(2.0, 6.0, 15.0))
+            negotiate(router, list(stranded), log, maxRounds=10, winPads=(2.0, 6.0, 15.0),
+                      deadline=time.perf_counter() + STRANDED_S)
             log(f"stranded GND pads: {sum(1 for c in stranded if router.connected(c))}/{len(stranded)} "
                 f"fanned out to the plane")
             audit(router, log, "stranded GND repair")
