@@ -49,6 +49,103 @@ static HeapItem heapPop(Heap *h) {
   return top;
 }
 
+// The open list: one unsorted bucket per unit of f, and a heap for the bucket being worked
+// on. Cells still far from being expanded cost one append; only the few thousand entries of
+// the current bucket are ever sorted, so the sorting stays in the processor's cache however
+// large the search grows. Entries come out in order of f exactly as from one big heap
+// (entries of equal f in no particular order).
+typedef struct { HeapItem *a; int32_t len, cap; } Bucket;
+
+static Bucket *buckets = NULL;
+static int64_t nBuckets = 0;      // allocated headers
+static int64_t curBucket = 0, maxBucket = -1;
+static int64_t bucketBytes = 0;   // memory held by bucket arrays
+static Heap heap = {0};
+#define MAX_BUCKETS ((int64_t)1 << 22)  // f past this shares the last bucket (still in order)
+#define KEEP_BUCKET_BYTES ((int64_t)256 << 20)
+
+// Empties the open list; its arrays are kept for the next search unless they have grown large.
+static void openReset(void) {
+  for (int64_t i = 0; i <= maxBucket; i++) buckets[i].len = 0;
+  if (bucketBytes + heap.cap * (int64_t)sizeof(HeapItem) > KEEP_BUCKET_BYTES) {
+    for (int64_t i = 0; i < nBuckets; i++) free(buckets[i].a);
+    free(buckets);
+    free(heap.a);
+    buckets = NULL;
+    heap.a = NULL;
+    heap.cap = 0;
+    nBuckets = 0;
+    bucketBytes = 0;
+  }
+  heap.len = 0;
+  curBucket = 0;
+  maxBucket = -1;
+}
+
+static void openPush(float f, int32_t n) {
+  int64_t i = f > 0 ? (int64_t)f : 0;
+  if (i >= MAX_BUCKETS) i = MAX_BUCKETS - 1;
+  if (i <= curBucket) {  // the current bucket (or, the estimate not being consistent, before it)
+    heapPush(&heap, f, n);
+    return;
+  }
+  if (i >= nBuckets) {
+    int64_t want = nBuckets ? nBuckets : 1 << 12;
+    while (want <= i) want *= 2;
+    if (want > MAX_BUCKETS) want = MAX_BUCKETS;
+    buckets = (Bucket *)realloc(buckets, (size_t)want * sizeof(Bucket));
+    memset(buckets + nBuckets, 0, (size_t)(want - nBuckets) * sizeof(Bucket));
+    nBuckets = want;
+  }
+  Bucket *b = buckets + i;
+  if (b->len == b->cap) {
+    int32_t cap = b->cap ? b->cap * 2 : 64;
+    b->a = (HeapItem *)realloc(b->a, (size_t)cap * sizeof(HeapItem));
+    bucketBytes += (int64_t)(cap - b->cap) * (int64_t)sizeof(HeapItem);
+    b->cap = cap;
+  }
+  b->a[b->len].f = f;
+  b->a[b->len].n = n;
+  b->len++;
+  if (i > maxBucket) maxBucket = i;
+}
+
+// 0 when the open list is empty
+static int openPop(HeapItem *out) {
+  while (heap.len == 0) {
+    int64_t i = curBucket + 1;
+    while (i <= maxBucket && buckets[i].len == 0) i++;
+    if (i > maxBucket) return 0;
+    curBucket = i;
+    // the bucket's array becomes the heap's (and the heap's old one the bucket's)
+    Bucket *b = buckets + i;
+    HeapItem *a = heap.a;
+    int64_t cap = heap.cap;
+    heap.a = b->a;
+    heap.len = b->len;
+    heap.cap = b->cap;
+    bucketBytes += (cap - b->cap) * (int64_t)sizeof(HeapItem);
+    b->a = a;
+    b->cap = (int32_t)cap;
+    b->len = 0;
+    for (int64_t k = heap.len / 2 - 1; k >= 0; k--) {  // make it a heap
+      HeapItem v = heap.a[k];
+      int64_t p = k;
+      for (;;) {
+        int64_t c = 2 * p + 1;
+        if (c >= heap.len) break;
+        if (c + 1 < heap.len && heap.a[c + 1].f < heap.a[c].f) c++;
+        if (heap.a[c].f >= v.f) break;
+        heap.a[p] = heap.a[c];
+        p = c;
+      }
+      heap.a[p] = v;
+    }
+  }
+  *out = heapPop(&heap);
+  return 1;
+}
+
 static const int DX[8] = {1, 1, 0, -1, -1, -1, 0, 1};
 static const int DY[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 
@@ -66,7 +163,6 @@ typedef struct { float g; int32_t par; uint32_t stamp; int8_t dir; uint8_t close
 static Node *nodes = NULL;
 static int64_t nodeCap = 0;
 static uint32_t searchNo = 0;
-static Heap heap = {0};
 // a buffer larger than this many cells (a near-whole-board window) is given back after the call
 #define KEEP_NODES ((int64_t)24 << 20)
 
@@ -91,11 +187,6 @@ static void nodesDone(void) {
     nodes = NULL;
     nodeCap = 0;
   }
-  if (heap.cap > KEEP_NODES) {
-    free(heap.a);
-    heap.a = NULL;
-    heap.cap = heap.len = 0;
-  }
 }
 
 // Returns path length written to outPath (source first); 0 = no path; -1 = outPath too small;
@@ -111,8 +202,7 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
   if (!nodesFor(N + 1)) return -2;
   Node *const nd = nodes;
   const uint32_t no = searchNo;
-  Heap *const h = &heap;
-  h->len = 0;
+  openReset();
   const int useH = tvia == NULL;
   const int64_t off[8] = {1, W + 1, W, W - 1, -1, -W - 1, -W, -W + 1};
   for (int i = 0; i < nsrc; i++) {
@@ -124,12 +214,12 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
     nd[n].closed = 0;
     nd[n].stamp = no;
     int yx = (int)(n % plane), y = yx / W, x = yx % W;
-    heapPush(h, useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0, n);
+    openPush(useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0, n);
   }
   int32_t end = -1;
   int64_t expanded = 0;
-  while (h->len > 0) {
-    HeapItem it = heapPop(h);
+  HeapItem it;
+  while (openPop(&it)) {
     int32_t n = it.n;
     Node *cur = nd + n;  // on the heap, so of this search
     if (cur->closed) continue;
@@ -166,7 +256,7 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
         o->dir = (int8_t)d;
         o->closed = 0;
         o->stamp = no;
-        heapPush(h, ng + (useH ? hweight * octile(nx, ny, tx0, ty0, tx1, ty1) : 0), m);
+        openPush(ng + (useH ? hweight * octile(nx, ny, tx0, ty0, tx1, ty1) : 0), m);
       }
     }
     if (viaok[yx]) {
@@ -185,7 +275,7 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
           o->dir = 8;
           o->closed = 0;
           o->stamp = no;
-          heapPush(h, ng + (useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0), m);
+          openPush(ng + (useH ? hweight * octile(x, y, tx0, ty0, tx1, ty1) : 0), m);
         }
       }
       if (tvia && tvia[yx]) {
@@ -196,7 +286,7 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
           o->par = n;
           o->closed = 0;
           o->stamp = no;
-          heapPush(h, ng, TERM);
+          openPush(ng, TERM);
         }
       }
     }
@@ -218,6 +308,7 @@ int astar(int L, int H, int W, const float *cost, const uint8_t *viaok, float vi
     }
   }
   nodesDone();
+  openReset();
   return len;
 }
 
