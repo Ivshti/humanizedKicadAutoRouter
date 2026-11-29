@@ -21,6 +21,10 @@ def _load():
                         ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float,
                         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, P, ctypes.c_int,
                         ctypes.c_int64, P, P, ctypes.c_float, P]
+    k.astarBounded.restype = ctypes.c_int
+    k.astarBounded.argtypes = k.astar.argtypes + [P, P]
+    k.leftBound.restype = ctypes.c_int
+    k.leftBound.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, P, P, ctypes.c_float, ctypes.c_float, P, P, P]
     k.reach.restype = ctypes.c_int
     k.reach.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, P, P, P, P, ctypes.c_int, P, ctypes.c_int,
                         ctypes.c_int, ctypes.c_int64, P]

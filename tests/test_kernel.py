@@ -136,6 +136,72 @@ def checkLayerCost(rng):
     check("a layer's cost raster: the kernel's one pass equals the numpy reference, bit for bit", good)
 
 
+def checkLeftBound(rng):
+    """The wall-aware estimate must never promise more than the cheapest path really costs
+    (or a search using it would pass the better path by), and must not call a cell cut off
+    that a search can leave."""
+    k = native.kernel
+    L, H, W = 2, 70, 110
+    tooHigh = cutOff = found = sharper = 0
+    for trial in range(60):
+        cost = np.ones((L, H, W), np.float32)
+        cost[rng.integers(L), :, :] *= [1.0, 2.5][trial % 2]            # one layer dearer
+        for _ in range(4):   # strips of cheap cells, as beside existing tracks
+            l, y, x = rng.integers(L), rng.integers(H), rng.integers(W - 40)
+            cost[l, y:y + 2, x:x + 40] *= [0.55, 0.8][rng.integers(2)]
+        for _ in range(12):   # walls with gaps
+            l, y, x, n = rng.integers(L), rng.integers(H), rng.integers(W), rng.integers(10, 60)
+            if rng.random() < 0.5:
+                cost[l, y, x:x + n] = -1
+            else:
+                cost[l, y:y + n, x] = -1
+        if trial % 3 == 0:
+            cost[:, :, 50:53] = -1     # a wall right across both layers ...
+            cost[trial % 2, 20:23, 50:53] = 1   # ... with one door
+        cost = np.ascontiguousarray(cost)
+        viaok = (rng.random((H, W)) < 0.02).astype(np.uint8) * rng.integers(1, 3, (H, W)).astype(np.uint8)
+        target = np.zeros((L, H, W), np.uint8)
+        ty, tx, tl = rng.integers(5, H - 5), rng.integers(60, W - 5), rng.integers(L)
+        target[tl, ty:ty + 2, tx:tx + 3] = 1
+        target &= (cost >= 0).astype(np.uint8)
+        lowC = np.empty((L, (H + 7) // 8, (W + 7) // 8), np.float32)
+        left = np.empty_like(lowC)
+        assert k.leftBound(L, H, W, cost.ctypes.data, viaok.ctypes.data, 20.0, 100.0, target.ctypes.data,
+                           lowC.ctypes.data, left.ctypes.data)
+        out = np.empty(H * W * 2 + 16, np.int32)
+        for _ in range(8):
+            sl, sy, sx = rng.integers(L), rng.integers(H), rng.integers(0, 45)
+            if cost[sl, sy, sx] < 0:
+                continue
+            src = np.array([sl * H * W + sy * W + sx], np.int32)
+            # the cheapest path there is: no estimate, no turn costs
+            n = k.astar(L, H, W, cost.ctypes.data, viaok.ctypes.data, 20.0, target.ctypes.data, None,
+                        src.ctypes.data, 1, 0.0, 0.0, 0.0, 0, 0, 0, 0, out.ctypes.data, len(out), 10_000_000,
+                        None, None, 100.0, None)
+            bound = float(left[sl, sy // 8, sx // 8])
+            if n <= 0:
+                continue
+            found += 1
+            path = out[:n].tolist()
+            real = 0.0
+            for a, b in zip(path, path[1:]):
+                if a // (H * W) != b // (H * W):
+                    real += 100.0 if viaok.reshape(-1)[a % (H * W)] == 2 else 20.0
+                else:
+                    step = 1.0 if abs(a - b) in (1, W) else 1.41421356
+                    real += step * 0.5 * float(cost.reshape(-1)[a] + cost.reshape(-1)[b])
+            cutOff += bound >= 1e29
+            tooHigh += bound > real * (1 + 1e-5) + 1e-3
+            ys, xs = np.nonzero(target.any(axis=0))
+            dx = max(xs.min() - sx, sx - xs.max(), 0)
+            dy = max(ys.min() - sy, sy - ys.max(), 0)
+            sharper += bound > 0.55 * (max(dx, dy) + 0.41421356 * min(dx, dy))
+    check(f"the wall-aware estimate never exceeds the cheapest path's cost ({found} paths)", found > 150 and tooHigh == 0)
+    check("and never calls a cell cut off that has a path", cutOff == 0)
+    check(f"and is above the octile estimate where walls or dear cells are in the way ({sharper} of {found})",
+          sharper > found // 4)
+
+
 def main():
     cost, via = boxed()
     f = reach(cost, via, [(0, 10, 10)], [(0, 30, 40)])
@@ -207,9 +273,10 @@ def main():
     check("the capped distance transforms equal the full one up to the cap, and read further beyond it", good)
     checkForeignDist(rng)
     checkLayerCost(rng)
+    checkLeftBound(rng)
     if FAILS:
         sys.exit(f"FAILED: {FAILS}")
-    print("PASS: flood, capped distance transforms and cost raster")
+    print("PASS: flood, capped distance transforms, cost raster and wall-aware estimate")
 
 
 if __name__ == "__main__":
