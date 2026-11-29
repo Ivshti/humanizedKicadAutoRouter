@@ -340,15 +340,17 @@ class Router:
         nc = self.m.classes[cls]
         pc = self.powerClass(net)
         sig = self.signalWidth()
+        # a signal may neck, within neckMm of a pin narrower than it, down to the board's
+        # minimum track width: a 0.4 mm track cannot leave a 0.5 mm pitch QFP's pin straight
+        # out at full width without breaking clearance to the next pin, and a person necks
+        # it there (TCKB's STM32s, CoreOne's xCORE-200)
+        sigNeck = min(sig, max(self.m.minTrack, self.SIGNAL_NECK_MIN))
         if pc:
-            # power may neck to signal width at its pins (fine-pitch regulators)
-            w, narrow = max(self.k.powerWidth[pc], nc.width), min(nc.width, sig)
+            # power may neck as far at its pins (fine-pitch regulators); ruleForConn first
+            # tries no thinner than the pads, this only when that does not fit (conn.thin)
+            w, narrow = max(self.k.powerWidth[pc], nc.width), min(nc.width, sigNeck)
         elif cls == "Default":
-            # a signal may neck, within neckMm of a pin narrower than it, down to the board's
-            # minimum track width: a 0.4 mm track cannot leave a 0.5 mm pitch QFP's pin
-            # straight out at full width without breaking clearance to the next pin, and a
-            # person necks it there (TCKB's STM32s, CoreOne's xCORE-200)
-            w, narrow = sig, min(nc.width, max(self.m.minTrack, self.SIGNAL_NECK_MIN))
+            w, narrow = sig, min(nc.width, sigNeck)
         else:
             w = narrow = nc.width
         return NetRule(w, min(narrow, w), nc.clearance, nc.viaDia, nc.viaDrill, cls)
