@@ -208,6 +208,8 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
     if unrouted and deadline:
         unrouted = rescue(router, [c for c in conns if not leftToPour(c)], log,
                           deadline)
+    if deadline:
+        relinkGround(router, conns, log, deadline)
     log(f"negotiation: {rounds} rounds, {len(unrouted)} unrouted: "
         + ", ".join(f"{c.net}:{c.a.ref}.{c.a.num}->{(c.b.ref + '.' + c.b.num) if c.b else 'plane'}"
                     for c in unrouted[:30]))
@@ -672,6 +674,20 @@ def rescue(router, conns, log, deadline):
     return [c for c in conns if not router.connected(c)]
 
 
+def relinkGround(router, conns, log, deadline):
+    """Two-layer ground links that did not fit or were ripped: one short push and shove of
+    their own. It keeps its best state as counted on the signals, so a link never costs a
+    signal; the pour still joins whatever stays open."""
+    soft = [c for c in conns if c.soft and not router.connected(c)]
+    if not soft or deadline - time.perf_counter() < 5:
+        return
+    for c in soft:
+        c.thin = True   # at signal width: the pour around it carries the current
+    negotiate(router, list(soft), log, maxRounds=3,
+              deadline=min(deadline, time.perf_counter() + max(10.0, (deadline - time.perf_counter()) / 3)))
+    log(f"ground links: {sum(1 for c in soft if router.connected(c))}/{len(soft)} open links wired again")
+
+
 def reconnect(router, conns, log, deadline=None):
     """Connections the tidying passes left apart are routed again (push and shove if
     need be); returns what is still apart."""
@@ -1031,6 +1047,7 @@ def main():
         # the finishing stages (pours, stitching, DRC, tidy) need the last part of the budget
         cleanup(router, log, deadline=t0 + args.minutes * 60 * 0.85)
         reconnect(router, [c for c in conns if not leftToPour(c)], log, deadline)
+        relinkGround(router, conns, log, t0 + args.minutes * 60 * 0.85)
         skewRules = readSkewRules(os.path.join(srcDir, name + ".kicad_dru"))
 
         def skewBudget(net):

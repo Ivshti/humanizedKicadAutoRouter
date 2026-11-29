@@ -293,6 +293,13 @@ class Router:
             pw = base.width if self.powerClass(conn.net) else self.k.powerWidth["Rail"]
             w = max(base.narrow, min(pw, padMinDim(conn.a)))
             return NetRule(w, w, base.clearance, base.viaDia, base.viaDrill, base.cls)
+        if conn.soft:
+            # a two-layer ground link joins pads the pour may miss; the pour carries the
+            # current, so it may be as thin as a signal where rail width does not fit
+            w = max(self.m.classes[base.cls].width, base.narrow)
+            return NetRule(base.width, min(w, base.width), base.clearance, base.viaDia, base.viaDrill,
+                           base.cls) if not conn.thin else NetRule(w, w, base.clearance, base.viaDia,
+                                                                  base.viaDrill, base.cls)
         # the net class's track width is the designer's floor: a current only widens it
         classWidth = max(self.m.classes[base.cls].width, base.narrow)
         if conn.amps <= 0:
