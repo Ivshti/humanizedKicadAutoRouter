@@ -81,9 +81,12 @@ def prepare(board, bd):
                            capture_output=True, text=True)
         if not inp.exists():
             raise RuntimeError(f"{board['name']}: pcbnew could not resave {src}: {p.stderr[-400:]}")
-        dru = src.with_suffix(".kicad_dru")
-        if dru.exists():
-            shutil.copy(dru, bd / "input.kicad_dru")
+        # the project and rules as the source has them: pcbnew writes no project file when
+        # another process holds the source project's lock (runs prepared in parallel)
+        for ext in (".kicad_pro", ".kicad_dru"):
+            s = src.with_suffix(ext)
+            if s.exists() and not (bd / f"input{ext}").exists():
+                shutil.copy(s, bd / f"input{ext}")
     report = bd / "input.drc.json"
     return inp, (json.loads(report.read_text()) if report.exists() else runDrc(inp, report))
 
