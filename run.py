@@ -25,7 +25,7 @@ import shapely
 from shapely.geometry import LineString, Point
 
 from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, PHYSICAL, Keepout,
-                        boardPlanes, existingCopper, fillZones, innerPlaneFills, loadModel,
+                        boardPlanes, detach, existingCopper, fillZones, innerPlaneFills, loadModel,
                         planeLayersOf, polySetToShapely, readAreaTrackRules, readCourtyardClearances,
                         readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
 from emit import addPlanes, runDrc, writeItem, writeRoutes
@@ -282,7 +282,7 @@ def finishBoard(board, router, model, keepZones, conns, keepTracks=(), innerGnd=
     for z, m in zip(own, modes):
         z.SetIslandRemovalMode(m)
     for z in added:
-        board.Remove(z)
+        board.Delete(z)
     addPlanes(board, model.outline, planes)
     return nT, nV + nSt, nSt, stranded
 
@@ -1399,7 +1399,7 @@ def main():
         if floating:
             before = len(drc["unconnected_items"])
             for t in floating:
-                board.Remove(t)
+                detach(board, t)
             fillZones(board)
             board.Save(outBoard)
             after = runDrc(outBoard, os.path.join(args.out, "drc.json"))

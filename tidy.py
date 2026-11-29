@@ -44,7 +44,7 @@ from collections import defaultdict
 
 import pcbnew
 
-from boardModel import fillZones, polySetToShapely
+from boardModel import detach, fillZones, polySetToShapely
 from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
@@ -694,7 +694,7 @@ def apply(board, edit):
             undo.append(("conn", op[1], op[1].GetLocalZoneConnection()))
             op[1].SetLocalZoneConnection(pcbnew.ZONE_CONNECTION_FULL)
         elif op[0] == "remove":
-            board.Remove(op[1])
+            detach(board, op[1])
             undo.append(("add", op[1]))
         else:
             _, t, a, b = op

@@ -320,6 +320,15 @@ def zoneToKeepout(z):
                    z.GetDoNotAllowZoneFills(), z.GetZoneName())
 
 
+def detach(board, item):
+    """Take an item off the board so that it can be put back (board.Add). pcbnew's Remove
+    hands the item to Python, and when Python frees it the board's own lists break: every
+    later GetTracks() raises "'SwigPyObject' object is not iterable". The item stays owned
+    by C++ instead (it is kept until the process ends). For good, use board.Delete."""
+    board.Remove(item)
+    item.thisown = 0
+
+
 def ripCopper(board, keep=(), keepTracks=()):
     """Remove every track, via and copper zone except the zones in `keep` and the tracks
     and vias whose uuids are in `keepTracks`; rule areas stay (they are design intent)."""

@@ -246,6 +246,38 @@ def testDangling():
           "dangling: a lane is cut back to where the route joins it, not removed")
 
 
+FREED = """
+import gc, sys
+sys.path.insert(0, sys.argv[2])
+import pcbnew
+import tidy as T
+board = pcbnew.LoadBoard(sys.argv[1])
+stub = next(t for t in board.GetTracks() if t.GetEnd().y == int(43e6))
+undo = T.apply(board, [("remove", stub)])
+del stub, undo   # the last references to the removed track
+gc.collect()
+print([t.GetNetname() for t in board.GetTracks()])
+"""
+
+
+def testRemovedFreed():
+    """A removal tidy keeps, once nothing in Python holds the removed track any more: the
+    board must still read. pcbnew's Remove hands the track to Python, and Python freeing it
+    corrupts pcbnew's bindings: every later GetTracks() raised "'SwigPyObject' object is
+    not iterable" (the crash in writeRouterCopper after tidy). It shows only in a process
+    that has not made a track of its own (a run that laid nothing new), so it runs in one."""
+    import subprocess
+    B = Board()
+    B.pad("P1", "A", (5, 40)); B.pad("P2", "A", (15, 40))
+    B.track("A", (5, 40), (15, 40))
+    B.track("A", (10, 40), (10, 43))
+    path = os.path.join(tempfile.mkdtemp(), "freed.kicad_pcb")
+    B.b.Save(path)
+    p = subprocess.run([sys.executable, "-c", FREED, path, os.path.dirname(HERE)], capture_output=True, text=True)
+    out = p.stdout.strip().splitlines()[-1:] or [p.stderr.strip()[-200:]]
+    check(p.returncode == 0 and out == ["['A']"], f"removed and freed: the board still reads ({out[0]})")
+
+
 def testLoneVia():
     B = Board()
     lone = B.via("A", (30, 10))
@@ -383,7 +415,7 @@ def testWithDrc():
 
 
 if __name__ == "__main__":
-    for f in (testOverlap, testInPad, testCollinear, testOvershoot, testDangling, testLoneVia,
+    for f in (testOverlap, testInPad, testCollinear, testOvershoot, testDangling, testRemovedFreed, testLoneVia,
               testPadlessGnd, testStale, testPadStub, testWithDrc):
         f()
     if FAILS:
