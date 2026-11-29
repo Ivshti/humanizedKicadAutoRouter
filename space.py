@@ -58,6 +58,7 @@ class Space:
         self.viaAt = np.zeros((self.H, self.W), np.int16)    # via centre owner
         self.holeMask = np.zeros((self.H, self.W), bool)     # every drilled hole
         self.items = {}
+        self.wide = {}     # iid -> item keeping more than WIDE off
         self.nextId = 1
         self.buckets = [defaultdict(set) for _ in range(self.L)]
         self.bucket = 2.0
@@ -119,15 +120,21 @@ class Space:
         return win, d2 <= radius * radius
 
     # ---- items -------------------------------------------------------------------
+    WIDE = 0.5   # mm: items keeping more than this off (a mounting hole's own 1.6 mm, a high
+                 # voltage pad's) are looked at by every exact check, past its search reach
+
     def add(self, item):
         item.iid = self.nextId
         self.nextId += 1
         self.items[item.iid] = item
+        if item.clearance > self.WIDE:
+            self.wide[item.iid] = item
         self.stamp(item)
         self.index(item, True)
         return item
 
     def remove(self, iid):
+        self.wide.pop(iid, None)
         item = self.items.pop(iid)
         self.index(item, False)
         # copper stamped fixed (pads, holes, the board's own copper) leaves the fixed raster
@@ -297,7 +304,11 @@ class Space:
             dy = max(b[1] - maxy, miny - b[3], 0.0)
             return dx * dx + dy * dy >= need * need
         bad = []
-        for other in self.query(layers, (minx - reach, miny - reach, maxx + reach, maxy + reach)):
+        cands = self.query(layers, (minx - reach, miny - reach, maxx + reach, maxy + reach))
+        if self.wide:
+            seen = {o.iid for o in cands}
+            cands += [w for w in self.wide.values() if w.iid not in seen and set(w.layers) & set(layers)]
+        for other in cands:
             if other.iid in ignore:
                 continue
             if other.kind == "hole":
