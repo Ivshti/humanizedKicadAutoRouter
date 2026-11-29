@@ -303,9 +303,9 @@ class Space:
             if other.kind == "hole":
                 if other.net == net and not isVia:
                     continue
-                # copper to hole edge; via drill to hole edge
+                # copper to hole edge (the hole's own clearance when larger); via drill to hole edge
                 d = geom.distance(other.geom)
-                need = holeClearance
+                need = max(holeClearance, other.clearance)
                 if isVia:
                     c = Point(geom.centroid)
                     need = max(need, 0)

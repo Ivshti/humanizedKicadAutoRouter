@@ -417,11 +417,11 @@ class Router:
                     if l in (F, B):
                         sub = sp.smdPad[i0:i1, j0:j1]
                         sub[mask] = nid
-        hc = self.m.minHoleClearance - self.sp.defaultClearance
-        for (x, y, r, hnet) in self.m.holes:
+        for (x, y, r, hnet, own) in self.m.holes:
+            hc = max(self.m.minHoleClearance, own) - self.sp.defaultClearance
             geom = Point(x, y).buffer(r * CIRC, 16)
             hid = self.netId[hnet] if hnet else HARD
-            it = Item(0, hid, "hole", self.allLayers, geom, 0.0, pts=((x, y),), drill=2 * r)
+            it = Item(0, hid, "hole", self.allLayers, geom, own, pts=((x, y),), drill=2 * r)
             sp.add(it)
             win, mask = sp.rasterMask(geom)
             if mask.size:

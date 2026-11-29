@@ -138,7 +138,7 @@ class Model:
     pads: list
     footprints: dict
     keepouts: list
-    holes: list           # (x, y, radius, net) of every drilled hole that is not a via
+    holes: list           # (x, y, radius, net, own clearance) of every drilled hole that is not a via
     minHoleClearance: float
     minHoleToHole: float
     edgeClearance: float
@@ -220,8 +220,10 @@ def loadModel(board, proPath):
             c = pad.GetPosition()
             center = (c.x / NM, c.y / NM)
             if attr == pcbnew.PAD_ATTRIB_NPTH:
+                # a mounting hole often keeps copper further off than the board's minimum:
+                # its own clearance (MNT204 on CoreOne: 1.6 mm)
                 d = pad.GetDrillSize()
-                holes.append((center[0], center[1], max(d.x, d.y) / NM / 2, ""))
+                holes.append((center[0], center[1], max(d.x, d.y) / NM / 2, "", (pad.GetLocalClearance() or 0) / NM))
                 continue
             layers = [k for k, kl in KICAD_LAYERS.items() if pad.IsOnLayer(kl)]
             if not layers:
@@ -234,7 +236,7 @@ def loadModel(board, proPath):
             if attr == pcbnew.PAD_ATTRIB_PTH:
                 d = pad.GetDrillSize()
                 drill = max(d.x, d.y) / NM
-                holes.append((center[0], center[1], drill / 2, str(pad.GetNetname())))
+                holes.append((center[0], center[1], drill / 2, str(pad.GetNetname()), 0.0))
             # an edge-connector pad (gold finger) is a surface pad too: no hole reaches a plane
             surface = attr in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN)
             pm = Pad(fp.GetReference(), str(pad.GetNumber()), str(pad.GetNetname()), layers, poly,
