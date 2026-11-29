@@ -24,7 +24,7 @@ import pcbnew
 import shapely
 from shapely.geometry import LineString, Point
 
-from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, PHYSICAL, Keepout,
+from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NAMES, NM, PHYSICAL, Keepout,
                         boardPlanes, detach, existingCopper, fillZones, innerPlaneFills, loadModel,
                         planeLayersOf, polySetToShapely, readAreaTrackRules, readCourtyardClearances,
                         readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
@@ -607,6 +607,84 @@ def acrossAntennas(router, conns, unrouted, detour=1.8):
         out.append(f"placement: {c.net} {c.a.ref}.{c.a.num} -> {c.b.ref}.{c.b.num} crosses the antenna "
                    f"{', '.join(hit)} (no via under it, no track on its side): {how}")
     return out
+
+
+def bgaFanout(router, board, model, log):
+    """The BGA fanout a person lays before anything else: every ball inside a ball grid's
+    outer two rings whose net leaves the part (a signal or a supply that is not a plane)
+    gets a short track on its own layer to a via in the gap between it and three
+    neighbours, on the side away from the grid's centre (another gap when that one is
+    taken or too tight). The outer two rings leave on the balls' own layer. A ball that
+    already has copper of its net (the designer's fanout) is left alone. The copper goes
+    on the board as router copper an earlier run drew: fixed while routing, but push and
+    shove may rip it like a route. Returns the uuids of what was laid."""
+    nets = board.GetNetsByName()
+    tracks, vias, uuids, temp = [], [], set(), []
+    for ref in sorted(model.footprints):
+        grid = router.gridArray(ref)
+        if grid is None:
+            continue
+        pitch, (x0, y0, x1, y1) = grid
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        laid = tight = 0
+        used = set()
+        for pad in router.padsOfRef.get(ref, ()):
+            net = pad.net
+            if not net or not pad.smd or net in router.planeNets or len(model.nets.get(net, ())) < 2:
+                continue
+            x, y = pad.center
+            if min(x - x0, x1 - x, y - y0, y1 - y) < 1.5 * pitch:
+                continue   # the outer two rings
+            nid = router.netId[net]
+            layer = pad.layers[0]
+            if any(it.kind in ("track", "via") and it.geom.intersects(pad.poly)
+                   for it in router.sp.query(router.allLayers, pad.poly.bounds) if it.net == nid):
+                continue
+            rule = router.rules[net]
+            w = rule.narrow
+            sx, sy = (1 if x >= cx else -1), (1 if y >= cy else -1)
+            for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
+                v = (round(x + dx * pitch / 2, 4), round(y + dy * pitch / 2, 4))
+                if v in used:
+                    continue
+                via = router.viaItem(net, v, rule, 0)
+                trk = router.trackItem(net, layer, pad.center, v, w, rule.clearance, 0)
+                if not router.viaPadOk(v, rule.viaDia / 2) or router.check(via) or router.check(trk) \
+                        or router.viaSpacing([via] + [t for t in temp if t.kind == "via"]):
+                    continue
+                for it in (via, trk):
+                    router.sp.add(it)
+                    temp.append(it)
+                used.add(v)
+                t = pcbnew.PCB_TRACK(board)
+                t.SetStart(pcbnew.VECTOR2I(int(round(x * NM)), int(round(y * NM))))
+                t.SetEnd(pcbnew.VECTOR2I(int(round(v[0] * NM)), int(round(v[1] * NM))))
+                t.SetWidth(int(round(w * NM)))
+                t.SetLayer(KICAD_LAYERS[layer])
+                t.SetNet(nets[net])
+                board.Add(t)
+                pv = pcbnew.PCB_VIA(board)
+                pv.SetPosition(pcbnew.VECTOR2I(int(round(v[0] * NM)), int(round(v[1] * NM))))
+                pv.SetViaType(pcbnew.VIATYPE_THROUGH)
+                pv.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
+                pv.SetWidth(int(round(rule.viaDia * NM)))
+                pv.SetDrill(int(round(rule.viaDrill * NM)))
+                pv.SetNet(nets[net])
+                board.Add(pv)
+                tracks.append((net, layer, pad.center, v, w, t.m_Uuid.AsString()))
+                vias.append((net, v, rule.viaDia, rule.viaDrill, pv.m_Uuid.AsString()))
+                uuids |= {t.m_Uuid.AsString(), pv.m_Uuid.AsString()}
+                laid += 1
+                break
+            else:
+                tight += 1
+        if laid or tight:
+            log(f"BGA fanout: {ref}: {laid} inner balls given their via" + (f", {tight} with no room" if tight else ""))
+    for it in temp:
+        router.sp.remove(it.iid)
+    if uuids:
+        router.loadExisting(tracks, vias, soft=uuids)
+    return uuids
 
 
 def pinOrderCrossings(router, conns, near=1.6):
@@ -1300,6 +1378,9 @@ def main():
     for f in flows:
         if "minWidthMm" in f:
             router.flowFloor[f["net"]] = max(router.flowFloor.get(f["net"], 0.0), float(f["minWidthMm"]))
+    if router.k.bgaFanout and not args.stitch_only and args.tidy != "only":
+        laid = bgaFanout(router, board, model, log)
+        keepTracks |= laid
     conns, block, bundles = plan(model, router, log, flows)
     router.allConns = conns
     crossings = pinOrderCrossings(router, conns)

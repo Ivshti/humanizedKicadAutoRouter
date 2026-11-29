@@ -64,6 +64,8 @@ class Knobs:
                                  # net's too (a via crowding a pad, or in it, reads as a defect:
                                  # the Ambire signer's owner, 2026-10-25); GND fanouts use
                                  # fanoutViaGapMm
+    bgaFanout: bool = True       # before routing, every inner ball of a ball grid whose net leaves
+                                 # it gets its via (a dogbone), as a person fans a BGA out first
     viaPadFloorMm: float = 0.0   # the design rules' via-to-pad physical clearance: every via,
                                  # in a ball grid too, its own net's pads included
     hopMaxMm: float = 6.0        # a route that drops a layer and comes straight back within
@@ -2514,8 +2516,9 @@ class Router:
         for x in list(parent):
             if isinstance(x, tuple):
                 pads.setdefault(find(x), []).append(x)
+        base = min(self.existing, default=0)   # below the pieces of an earlier call
         for n, (root, members) in enumerate(clusters.items(), 1):
-            rid = -n
+            rid = base - n
             net = self.netName.get(members[0].net)
             nodes = list(pads.get(root, []))
             if net in self.planeNets and any(m.kind == "via" and self.onPlane(net, m.pts[0]) for m in members):
@@ -3104,9 +3107,17 @@ class Router:
         return it
 
     def gridCourtyards(self):
-        """The courtyards of the board's ball grids."""
-        return [fp.courtyard for ref, fp in self.m.footprints.items()
-                if fp.courtyard is not None and self.gridArray(ref) is not None]
+        """The courtyards of the board's ball grids (a grid without one: its balls' extent
+        and half a pitch round it)."""
+        out = []
+        for ref, fp in self.m.footprints.items():
+            grid = self.gridArray(ref)
+            if grid is None:
+                continue
+            pitch, (x0, y0, x1, y1) = grid
+            out.append(fp.courtyard if fp.courtyard is not None
+                       else box(x0 - pitch / 2, y0 - pitch / 2, x1 + pitch / 2, y1 + pitch / 2))
+        return out
 
     def viaPadOkIn(self, win, rv):
         """Cells of win where a via of radius rv keeps its gap to every pad edge, its own
