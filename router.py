@@ -200,7 +200,8 @@ class Router:
         self.netName = {i: n for n, i in self.netId.items()}
         # nets the board has; a board of four or more layers with no planes drawn gets a
         # ground plane on its inner layers, a two-layer board has no planes
-        groundPlane = model.copperLayers >= 4 or self.k.twoLayerGround == "pour"
+        # no pour without a board edge to fill to: a board with no outline wires its ground
+        groundPlane = not model.outlineGuessed and (model.copperLayers >= 4 or self.k.twoLayerGround == "pour")
         self.planeNets = (set(model.planes) or ({"GND"} if groundPlane else set())) & set(self.netId)
         self.hasPowerClasses = any(c in self.k.powerWidth for c in model.netClass.values())
         self.rules = {n: self.ruleFor(n) for n in model.netClass}

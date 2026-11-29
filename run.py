@@ -802,7 +802,7 @@ def main():
     model = loadModel(board, os.path.join(srcDir, name + ".kicad_pro"))
     # a board without inner zones gets solid ground on its inner layers; a two-layer board
     # has none: its ground is the outer pours (twoLayerGround "pour") or wired as a rail
-    innerGnd = not boardZones and model.copperLayers >= 4
+    innerGnd = not boardZones and model.copperLayers >= 4 and not model.outlineGuessed
     model.planes = innerPlaneFills(board, boardZones, model.outline) if boardZones else {}
     log(f"model: {len(model.pads)} pads, {len(model.nets)} nets, {len(model.keepouts)} keepouts, "
         f"{model.copperLayers} copper layers, {len(model.copper)} pieces of copper text or graphics")
