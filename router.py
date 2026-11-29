@@ -2868,6 +2868,64 @@ class Router:
     ESCAPE_PAST_MM = 0.15   # how far past a ball grid's courtyard a pair's escape runs
     ROW_RUN_MM = 4.0        # how far a pair leaving a row of pins runs on straight past them
 
+    def escapeGauge(self, reachMm=1.0, pitchMax=0.65):
+        """Before routing: per side of each fine-pitch row part (a QFN, QFP or SON with 16 or
+        more SMD pads at pitchMax or finer), how many of its connected pins have a straight
+        way out: a track at signal width from the pin's outer end, reachMm past it, clear of
+        every other net's copper and of other parts' bodies. A side whose pins have no way
+        out cannot escape however long the routing runs. [(ref, pitch, {side: (free, total)})]."""
+        names = {(0, -1): "north", (1, 0): "east", (0, 1): "south", (-1, 0): "west"}
+        w = self.signalWidth()
+        out = []
+        for ref, fp in sorted(self.m.footprints.items()):
+            pads = [p for p in fp.pads if p.smd]
+            if len(pads) < 16 or self.gridArray(ref) is not None:
+                continue
+            # pads stacked on one spot (a USB-C receptacle's A and B rows) are not a pitch
+            pitch = min((d for i, a in enumerate(pads) for b in pads[i + 1:]
+                         for d in (math.dist(a.center, b.center),) if d > 1e-3), default=0.0)
+            if not 0 < pitch <= pitchMax:
+                continue
+            sides = {}
+            for p in pads:
+                if not p.net or p.net in self.planeNets or len(self.m.nets.get(p.net, ())) < 2:
+                    continue
+                # the pad's own long axis (a rotated part's pads are not along x or y),
+                # pointing away from the part's centre
+                c = list(p.poly.minimum_rotated_rectangle.exterior.coords)[:3]
+                sides2 = [(c[1][0] - c[0][0], c[1][1] - c[0][1]), (c[2][0] - c[1][0], c[2][1] - c[1][1])]
+                (lx, ly), (sx, sy) = sorted(sides2, key=lambda v: -math.hypot(*v))
+                length, width = math.hypot(lx, ly), math.hypot(sx, sy)
+                if length < 1.2 * width:
+                    continue   # a square pad (an exposed pad, a corner pin): no row direction
+                u = (lx / length, ly / length)
+                if u[0] * (p.center[0] - fp.pos[0]) + u[1] * (p.center[1] - fp.pos[1]) < 0:
+                    u = (-u[0], -u[1])
+                half = length / 2
+                e0 = (p.center[0] + u[0] * half, p.center[1] + u[1] * half)
+                e1 = (e0[0] + u[0] * reachMm, e0[1] + u[1] * reachMm)
+                layer = p.layers[0]
+                lane = LineString([e0, e1]).buffer(w / 2, cap_style=2)
+                rule = self.rules[p.net]
+                free = not self.sp.violations(self.netId[p.net], (layer,), lane, rule.clearance,
+                                              local=self.courtyardRules)
+                if free:
+                    win, mask = self.sp.segMask(e0, e1, w / 2)
+                    i0, j0, i1, j1 = win
+                    if mask.size:
+                        others = np.zeros_like(mask)
+                        for bref, side, wwin, bmask in self.bodyRasters:
+                            if bref != ref and side == layer:
+                                self.blit(others, win, wwin, bmask)
+                        free = not (others & mask).any()
+                compass = max(names, key=lambda d: d[0] * u[0] + d[1] * u[1])
+                n = sides.setdefault(names[compass], [0, 0])
+                n[0] += free
+                n[1] += 1
+            if sides:
+                out.append((ref, pitch, {k: tuple(v) for k, v in sides.items()}))
+        return out
+
     def gridArray(self, ref):
         """(pitch, (minx, miny, maxx, maxy)) when the pads of `ref` sit on a square grid of
         at least 4 x 4 at 1 mm pitch or finer (a BGA); None for any other part."""

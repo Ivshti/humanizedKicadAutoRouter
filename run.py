@@ -1210,6 +1210,12 @@ def main():
         log("clearance inside courtyards (design rules): "
             + ", ".join(f"{ref} {mm:g} mm" for ref, mm in sorted(courtyards.items())))
     log(f"space: {router.sp.W}x{router.sp.H} cells @ {router.k.grid} mm")
+    for ref, pitch, sides in router.escapeGauge():
+        stuck = [s for s, (free, n) in sides.items() if free < n / 2]
+        log(("WARNING " if stuck else "") + f"escape gauge: {ref} ({pitch:.2f} mm pitch): "
+            + ", ".join(f"{s} {free}/{n}" for s, (free, n) in sorted(sides.items()))
+            + " pins have a straight way out" + (f"; the {' and '.join(stuck)} side cannot escape as placed"
+                                                 if stuck else ""))
     keepZones, keepTracks, designer = boardZones, set(), set()
     if args.keep_copper:
         # the output is the board as it is plus the new copper; its own copper is fixed
