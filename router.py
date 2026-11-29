@@ -2930,18 +2930,26 @@ class Router:
         return out
 
     def gridArray(self, ref):
-        """(pitch, (minx, miny, maxx, maxy)) when the pads of `ref` sit on a square grid of
-        at least 4 x 4 at 1 mm pitch or finer (a BGA); None for any other part."""
+        """(pitch, (minx, miny, maxx, maxy)) when the pads of `ref` fill an area as balls do
+        (a BGA: square, rectangular like an LPDDR4's 0.65 x 0.8 mm, or an irregular SoC ball
+        map), at 1 mm or finer; None for any other part. The pitch is the balls' typical
+        distance to their nearest neighbour; a ball grid is 16 or more pads over 4 or more
+        rows and columns, most of them with 3 or more neighbours within 1.3 pitches (a pin
+        of a row has 2)."""
         if ref not in self.grids:
             out = None
-            pads = self.padsOfRef.get(ref, ())
-            xs = sorted({round(p.center[0], 4) for p in pads})
-            ys = sorted({round(p.center[1], 4) for p in pads})
-            if len(pads) >= 16 and len(xs) >= 4 and len(ys) >= 4:
-                steps = [b - a for a, b in zip(xs, xs[1:])] + [b - a for a, b in zip(ys, ys[1:])]
-                pitch = min(steps)
-                if 0 < pitch <= 1.0 and all(abs(d / pitch - round(d / pitch)) < 0.01 for d in steps):
-                    out = (pitch, (xs[0], ys[0], xs[-1], ys[-1]))
+            pads = [p for p in self.padsOfRef.get(ref, ()) if p.smd]
+            xs = sorted({round(p.center[0] / 0.05) for p in pads})
+            ys = sorted({round(p.center[1] / 0.05) for p in pads})
+            # one point per ball: some footprints stack two pads on each (copper and paste)
+            c = np.unique(np.round(np.array([p.center for p in pads]).reshape(-1, 2), 4), axis=0)
+            if len(c) >= 16 and len(xs) >= 4 and len(ys) >= 4:
+                d = np.hypot(c[:, None, 0] - c[None, :, 0], c[:, None, 1] - c[None, :, 1])
+                np.fill_diagonal(d, np.inf)
+                pitch = float(np.median(d.min(axis=1)))
+                if 0 < pitch <= 1.0 and np.mean((d <= 1.3 * pitch).sum(axis=1) >= 3) >= 0.5:
+                    out = (pitch, (float(c[:, 0].min()), float(c[:, 1].min()),
+                                   float(c[:, 0].max()), float(c[:, 1].max())))
             self.grids[ref] = out
         return self.grids[ref]
 

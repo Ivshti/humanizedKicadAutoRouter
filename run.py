@@ -630,6 +630,14 @@ def bgaFanout(router, board, model, log):
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         laid = tight = 0
         used = set()
+        balls = [q.center for q in router.padsOfRef.get(ref, ()) if q.smd]
+
+        def step(x, y, sx, sy):
+            """Half the way to the next ball along the row (sx) and the column (sy): the gap
+            a via fits in on a square, rectangular or irregular ball map."""
+            row = [(bx - x) * sx for bx, by in balls if abs(by - y) < 0.3 * pitch and (bx - x) * sx > 1e-3]
+            col = [(by - y) * sy for bx, by in balls if abs(bx - x) < 0.3 * pitch and (by - y) * sy > 1e-3]
+            return min(row, default=pitch) / 2, min(col, default=pitch) / 2
         for pad in router.padsOfRef.get(ref, ()):
             net = pad.net
             if not net or not pad.smd or net in router.planeNets or len(model.nets.get(net, ())) < 2:
@@ -646,7 +654,8 @@ def bgaFanout(router, board, model, log):
             w = rule.narrow
             sx, sy = (1 if x >= cx else -1), (1 if y >= cy else -1)
             for dx, dy in ((sx, sy), (sx, -sy), (-sx, sy), (-sx, -sy)):
-                v = (round(x + dx * pitch / 2, 4), round(y + dy * pitch / 2, 4))
+                hx, hy = step(x, y, dx, dy)
+                v = (round(x + dx * hx, 4), round(y + dy * hy, 4))
                 if v in used:
                     continue
                 via = router.viaItem(net, v, rule, 0)
