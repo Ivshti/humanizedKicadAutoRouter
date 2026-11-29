@@ -87,8 +87,12 @@ Knobs worth knowing:
 | `topDiagonal` | `auto` | the top layer's main diagonal: `/`, `\` or `auto` |
 | `pairSkewMm` | 1.5 | length mismatch allowed in a differential pair with no skew rule of its own |
 | `signalWidth` | 0 | signal track width; 0 uses your Default net class |
+| `fatten` | `false` | `true`: power tracks are widened where there is room (2 mm down to 0.6 mm), each run to one width along all of it and no stub wider than its trunk; see [Power copper](#how-it-routes). `false`: power tracks keep their net class width, or the width the current from `--flows` needs |
 | `neckMm` | 0.5 | a power track narrows only this close to a pad of its own that is narrower than the track; anywhere else it keeps its width or the connection is reported unrouted |
-| `fanoutParts` | `caps-ics` | which ground pads get their own via: `all`; `caps-ics` (capacitors and multi-pin parts other than connectors; a resistor's, diode's or connector's ground pad takes the pour, and gets a via only when the pour misses it); or `none` (every ground pad takes the pour and stitching feeds the pour). With `none`, a pad the pour misses after routing is joined in this order: a passive's or connector's pad by a short track to the nearest stitched pour on its layer; a chip's exposed pad by a via inside it; a chip's pin by a via inside its pin ring; and only as a last resort by a via beside the pad, 0.5 mm clear of every pad. The log says which pads got what. Pads of other plane nets (a supply plane) always get their via, since nothing pours them on the outer layers |
+| `fanoutParts` | `caps-ics` | which ground pads get their own via: `all`; `caps-ics` (capacitors and multi-pin parts other than connectors; a resistor's, diode's or connector's ground pad takes the pour, and gets a via only when the pour misses it); or `none` (every ground pad takes the pour and stitching feeds the pour; the router draws no ground track). With `none`, a pad the pour misses after routing is listed in the log for you to decide; see `gndRepair`. Pads of other plane nets (a supply plane) always get their via, since nothing pours them on the outer layers |
+| `gndRepair` | `report` | with `fanoutParts=none`, what happens to a ground pad the pour misses after routing. `report`: it is listed in the log and nothing is added. `join`: it is joined, in this order: a passive's or connector's pad by a short track to the nearest stitched pour on its layer; a chip's exposed pad by a via inside it; a chip's pin by a via inside its pin ring; and only as a last resort by a via beside the pad, 0.5 mm clear of every pad. The log says which pads got what. A pad often misses the pour only because a route of this run passes it, a route you may still reject, which is why `report` is the default |
+| `viaPadGapMm` | `0.2` | bare board kept between any via's ring and any pad's edge, its own net's pads included, so no via lands in or against a pad. Ground fanout vias use `fanoutViaGapMm` instead. Inside a ball grid's courtyard only the design rules' clearance applies: a via between balls is how a BGA is fanned out |
+| `hopMaxMm` | `6.0` | a route that drops to the other layer and comes straight back up within this length is re-laid on its own layer, dropping both vias, wherever that fits |
 | `fanoutViaGapMm` | 0.25 | bare board kept between a ground fanout via and any pad edge, its own pad included |
 | `fanoutInsideMult` | 3 | how much more a fanout pays where its via does not belong: inside a small part's outline (so the via lands on the far side from its other pads), or in the band just outside a chip's ring of pins, where the wiring to its other pins arrives (so the via goes inside the ring, under the body) |
 | `thermalHard` | `true` | other nets may not cross the path of a ground pad's thermal spokes (except within 0.3 mm of their own pads); `false` makes it only a cost (`thermalPenalty`) |
@@ -157,15 +161,44 @@ check the following.
    skew budget (see below), and the clearance a rule sets inside a part's
    courtyard (`insideCourtyard('U1')`, the usual way to let one track pass
    between two balls of a fine-pitch BGA).
-3. **A 4-layer stack-up.** Layers are outer top, two inner, outer bottom.
-   Signals and power are routed on the outer layers only.
+3. **4, 6, 8 or more copper layers.** An inner layer with a copper zone of
+   yours on it is a plane; every other inner layer carries signals and power,
+   like the outer layers. The log's `stack:` line shows what it assumed, for
+   example `F.Cu signal / In1.Cu plane GND / In2.Cu signal / In3.Cu signal /
+   In4.Cu plane GND / B.Cu signal`. Vias go through the whole board; blind and
+   buried vias are not used.
+
+   A plane layer can also carry power, the way designers run supplies on the
+   ground layer with the pour flowing round them: write a `.kicad_dru` rule that
+   keeps every track off that layer except the power nets you name, e.g.
+
+   ```
+   (rule "In2: GND and power only"
+     (condition "A.Type == 'Track' && A.NetName != 'GND' && A.NetName != 'V3V3'")
+     (layer "In2.Cu")
+     (constraint disallow track))
+   ```
+
+   Those nets may then run trunks on that layer and drop to their pads by
+   via; the log lists them (`power on In2.Cu (design rules): ...`). Inner copper
+   carries less current than outer copper of the same width, so check the
+   trunks' current yourself.
 4. **Planes.** Copper zones you have drawn on the inner layers are kept exactly
    as they are: a solid ground plane, or a ground plane with a power pour on
-   the other inner layer, for example. Pads of a plane's net over the plane get
+   another inner layer, for example. Pads of a plane's net over the plane get
    a fanout via to it; pads outside a partial plane are wired to the net like
-   any other. If the board has no inner zones, both inner layers become solid
-   ground. Zones on the outer layers are removed with the rest of the copper
-   and poured again as ground; a power pour you had there comes back as
+   any other. If the board has no inner zones at all, ground goes on a standard
+   stack, so that every signal layer sits next to a plane:
+
+   | layers | stack (S signal, G ground) |
+   |---|---|
+   | 4 | S / G / G / S |
+   | 6 | S / G / S / S / G / S |
+   | 8 | S / G / S / G / G / S / G / S |
+
+   Draw your own inner zones if you want power planes or a different stack.
+   Zones on the outer layers are removed with the rest of the copper and
+   poured again as ground; a power pour you had there comes back as
    overlapping wide tracks (step 9 below).
 5. **Ground is the net called `GND`.** It gets the outer pours, return vias and
    the stitching via field.
@@ -188,10 +221,12 @@ check the following.
 7. **Keep-out areas** you have drawn (board-level or inside footprints) are
    obeyed.
 8. **Antennas:** a footprint whose reference starts with `ANT` owns its whole
-   courtyard on its side of the board. No other copper goes under it.
+   courtyard on its side of the board. No other copper goes under it, and no
+   via goes through it.
 9. **Big modules and connectors** (courtyard of 40 mm² or more): no foreign
-   copper goes under their bodies on their side. Their own pins can still
-   escape outward.
+   track goes under their bodies on their side. Their own pins can still
+   escape outward. Vias may go under them wherever their pads leave room, as
+   designers place them; draw a keep-out zone where you want none.
 10. **Fiducials (`FID…`) and mounting holes (`H…`)** are left alone.
 11. **Differential pairs** are found by name: `X_DP`/`X_DN`, `X_P`/`X_N`,
     `X+`/`X-`, and `CANH`/`CANL`. The pair gap is the net class's diff-pair
@@ -358,14 +393,16 @@ It follows the order a person uses:
    pair with no skew rule of its own that is off by several times the default
    budget took two different paths; it is reported and left alone rather than
    buried under bumps. So is a pair with no skew rule whose nets branch.
-10. **Power copper.** Power tracks are widened where there is room, one run at
-    a time: a run (a track's stretch on one layer, from via to via or pad)
-    gets one width, the widest that fits along all of it, so a trunk never
-    necks where the room runs out. No stretch of a connection is wider than
-    its longest one, and a tap is no wider than the trunk it joins, so there
-    are no fat stubs. Into a pad narrower than the track, it narrows to the
-    pad's size just before the pad. Nets in a net class named `Rail` are light
-    rails and keep their class width, unless `--flows` gives them a current.
+10. **Power copper.** Power tracks keep their net class width, or the width
+    their current from `--flows` needs (a trunk at least a power track's width).
+    With `--knob fatten=1` they are also widened where there is room, one run at
+    a time: a run (a track's stretch on one layer, from via to via or pad) gets
+    one width, the widest that fits along all of it, so a trunk never necks
+    where the room runs out. No stretch of a connection is wider than its
+    longest one, and a tap is no wider than the trunk it joins, so there are no
+    fat stubs. Into a pad narrower than the track, it narrows to the pad's size
+    just before the pad. Nets in a net class named `Rail` keep their class
+    width unless `--flows` gives them a current.
 11. **Return vias.** Every signal via without a ground via within 1.5 mm gets
     one within 2 mm, so the return current can change planes where the signal
     changes layers.
@@ -399,9 +436,12 @@ Signal tracks use the width of your Default net class.
 
 ## House rules it follows
 
-- Inner layers carry nothing but your planes (ground, if you drew none).
-- No copper of another net under the antenna or under module and connector
-  bodies on their side.
+- An inner plane layer carries nothing but its plane. Each signal layer has a
+  main direction: the outer layers run opposite diagonals, and inner signal
+  layers alternate horizontal and vertical, starting along the board's long
+  side, so neighbouring signal layers cross at right angles.
+- No track of another net under the antenna or under module and connector
+  bodies on their side, and no via under the antenna.
 - No via touches any SMD pad, and a ground fanout via keeps 0.25 mm of bare
   board to every pad.
 - Nothing of another net crosses the path of a ground pad's thermal spokes, so
@@ -428,9 +468,12 @@ $KPY run.py myboard.kicad_pcb --out routed/ --keep-copper --route blocks --knob 
 - `--route blocks` routes only the short wiring inside each functional block
   (an IC or module with its passives) and the ground fanouts. The buses
   between blocks are left for you.
-- `--nets` limits the run to the nets you name.
+- `--nets` limits the run to the nets you name; the clean-up at the end then
+  touches only their copper. With `--keep-copper` it never touches yours.
 - With `--keep-copper`, ground is poured only on outer layers that have no
-  ground zone of your own; your zones and the new ones are stitched as above.
+  ground zone of your own. Return vias go only beside the vias this run
+  laid, and a piece of pour the new tracks cut off gets its two vias, but
+  open pour gets no new grid of stitching vias: that is yours.
   Pairs that already have copper of yours are not length-matched.
 - Copper of yours that no longer touches any pad of its net (after you moved
   a part) is listed in the log; `--drop-stale` removes it, so the router does
@@ -552,23 +595,27 @@ Numbers are from the reference board, compared with the same board routed by han
   half to two-thirds coupled, like the hand-routed board. The long CAN pair
   varies from run to run (20–55%). Lengths are matched by serpentines; a pair
   with no straight run left to bend can stay a millimetre or two apart.
-- **4-layer boards with a `GND` net.** Two-layer and six-layer boards need
+- **Boards with a `GND` net and at least 4 layers.** Two-layer boards need
   changes.
+- **No BGA escape planning.** A fine-pitch BGA's inner balls need a via per
+  ball, placed between the balls, that the router does not plan; on a board
+  with one, some connections to its inner balls stay unrouted.
 - **Run time** is 6–10 minutes on the reference board. Most of it is push and
   shove, and it depends on how crowded the board is.
-- **Memory.** Everything is rasterised at 0.025 mm over the whole board, so
-  memory grows with board area: about 2.2 GB peak on the 88 × 70 mm reference
-  board, about 3.2 GB on a 133 × 81 mm one. Route one board at a time.
+- **Memory.** Everything is rasterised at 0.025 mm over the whole board and
+  every copper layer, so memory grows with board area and layer count: about
+  2.2 GB peak on the 88 × 70 mm 4-layer reference board, about 3.2 GB on a
+  133 × 81 mm 4-layer one. Route one board at a time.
 - **Runs are not deterministic.** Most of the variation comes from push and
   shove.
 - **Never moves parts.** If a placement is unroutable, it reports what is left
   unconnected.
+- **An inner layer with any zone is a plane.** A small local pour on an inner
+  layer makes that whole layer a plane for the router.
 - **A plane cut in pieces stays cut.** When your own copper cuts a plane in
   two (with `--keep-copper`, for example a row of vias across a narrow neck),
   the log warns, and pads tied to different pieces stay apart. Join the pieces
   on the board.
-- **Inner layers carry only planes.** A board that routes power on an inner
-  layer, rather than pouring it, gets that power routed on the outer layers.
 
 ---
 

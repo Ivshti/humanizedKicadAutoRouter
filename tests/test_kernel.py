@@ -53,7 +53,7 @@ def checkForeignDist(rng):
     """The kernel's capped distance to foreign copper against the full transform."""
     from shapely.geometry import box
     from space import Space
-    sp = Space(box(0, 0, 9, 7), 0.025, 0.02, 0.3, 0.2)
+    sp = Space(box(0, 0, 9, 7), 0.025, 0.02, 0.3, 0.2, 4)
     n = sp.occ.shape[0]
     for l in range(n):
         sp.occ[l] = np.where(rng.random((sp.H, sp.W)) < 0.002, rng.integers(-1, 6, (sp.H, sp.W)), 0)

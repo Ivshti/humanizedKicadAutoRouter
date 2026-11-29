@@ -210,7 +210,7 @@ def strictGraph(board, net, gone=()):
     Returns ({key: set of keys}, pad keys); pads are ("pad", i), copper its uuid."""
     gone = set(gone)
     items = [t for t in board.GetTracks() if t.GetNetname() == net and uid(t) not in gone]
-    layers = (pcbnew.F_Cu, pcbnew.In1_Cu, pcbnew.In2_Cu, pcbnew.B_Cu)
+    layers = tuple(board.GetEnabledLayers().CuStack())   # every copper layer of the board
     pads = [pd for fp in board.GetFootprints() for pd in fp.Pads() if pd.GetNetname() == net]
     geoms, meta = [], []   # meta: (key, layers, kind)
     for i, pd in enumerate(pads):
@@ -809,22 +809,80 @@ def keepSafe(board, edits, judge, base, log, label, deadline=None):
     return keptA + keptB, base
 
 
-def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", deadline=None):
+def splitDanglingTees(board):
+    """KiCad does not always join a track end that lies on the middle of another track of
+    its net (on its centreline, at a 45-degree track most of all) and reports it dangling.
+    Each such host track is split at that point, so the two share an end, as a person's
+    T-joint does; every other track stays as routed. Returns how many were split."""
+    board.BuildConnectivity()
+    cn = board.GetConnectivity()
+    tracks = [t for t in board.GetTracks() if t.GetClass() == "PCB_TRACK"]
+    split = 0
+    for t in tracks:
+        pos = pcbnew.VECTOR2I()
+        if not cn.TestTrackEndpointDangling(t, True, pos):
+            continue
+        q = (pos.x, pos.y)
+        for host in tracks:
+            if host is t or host.GetNetCode() != t.GetNetCode() or host.GetLayer() != t.GetLayer():
+                continue
+            a, b = xy(host.GetStart()), xy(host.GetEnd())
+            line = LineString([a, b])
+            if line.length < 1 or line.distance(Point(q)) > host.GetWidth() / 2 \
+                    or min(math.dist(q, a), math.dist(q, b)) < host.GetWidth() / 2:
+                continue
+            c = line.interpolate(line.project(Point(q)))
+            mid = pcbnew.VECTOR2I(int(round(c.x)), int(round(c.y)))
+            tail = pcbnew.PCB_TRACK(board)
+            tail.SetNet(host.GetNet())
+            tail.SetLayer(host.GetLayer())
+            tail.SetWidth(host.GetWidth())
+            tail.SetStart(mid)
+            tail.SetEnd(host.GetEnd())
+            host.SetEnd(mid)
+            board.Add(tail)
+            t.SetEnd(mid) if math.dist(xy(t.GetEnd()), q) < math.dist(xy(t.GetStart()), q) else t.SetStart(mid)
+            split += 1
+            break
+    return split
+
+
+def inScope(edit, nets, fixed):
+    """Whether an edit touches only copper it may: of `nets` (None: any net) and not among
+    the `fixed` uuids (the designer's copper)."""
+    for op in edit:
+        it = op[1]
+        if op[0] in ("pad", "solid"):
+            if nets is not None and it.GetNetname() not in nets:
+                return False
+            continue
+        if (nets is not None and it.GetNetname() not in nets) or it.m_Uuid.AsString() in fixed:
+            return False
+    return True
+
+
+def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", nets=None, fixed=frozenset(),
+         deadline=None):
     """Run the clean-up classes in order. report: list what each class would do and
-    change nothing. Past the deadline no further class is started. Returns {class: edits
-    kept (or found)}."""
+    change nothing. nets: only copper of these nets is edited (None: every net); fixed:
+    uuids of copper that is never edited (the designer's, when routing around it). Past
+    the deadline no further class is started. Returns {class: edits kept (or found)}."""
     base, apart = judge(board)
     allNets = {t.GetNetname() for t in board.GetTracks()}
     complete = allNets - apart
+    scope = None if nets is None else set(nets)
     done = {}
+
+    def find(cls, which):
+        return [e for e in FINDERS[cls](board, which) if inScope(e, scope, fixed)]
     for cls in classes:
         if deadline and time.perf_counter() > deadline:
             log(f"tidy: out of time before {cls}; the rest is left as routed")
             break
-        nets = complete if cls in COMPLETE_ONLY else None
+        which = complete if cls in COMPLETE_ONLY else None
         total = []
         for _ in range(20):   # dangling stubs peel off one piece per round
-            edits = FINDERS[cls](board, nets)
+            edits = find(cls, which)
             if report:
                 total = edits
                 break
@@ -853,7 +911,7 @@ def tidy(board, judge, log, report=False, classes=CLASSES, plane="GND", deadline
             for _ in range(5):
                 more = 0
                 for again in ("dangling", "loneVia"):
-                    edits = FINDERS[again](board, complete)
+                    edits = find(again, complete)
                     kept, base = keepSafe(board, keepJoined(board, edits, log, again), judge, base, log, again, deadline)
                     (done["dangling"] if again == "dangling" else total).extend(kept)
                     more += len(kept)

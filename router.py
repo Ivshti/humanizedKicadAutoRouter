@@ -20,9 +20,9 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 import native
-from boardModel import B, F, IN1, IN2
+from boardModel import B, F, KICAD_LAYERS, LAYER_NAMES, PHYSICAL, defaultPlaneLayers
 from native import edt, edtNear
-from space import HARD, NLAYERS, Item, Space
+from space import HARD, Item, Space
 
 # shapely's round shapes are polygons inside the true circle; scale them so the polygon
 # lies outside it and every clearance it passes holds for the real round copper
@@ -37,6 +37,11 @@ class Knobs:
     seed: int = 0                # 0: the routing order as planned; another: each connection's
                                  # place in it shaken a little (reproducibly), to try other orders
     powerWidth: dict = field(default_factory=lambda: {"Power": 0.5, "Rail": 0.3})
+    fatten: bool = False         # power copper widened to the widest that fits (2 mm down to
+                                 # 0.6 mm, capped by the pads it lands on), so a net's tracks
+                                 # overlap into a small pour. Off: a power track keeps its class
+                                 # width, or the width its --flows current needs (the Ambire
+                                 # signer's owner, 2026-10-23: "random slabs of thick trace")
     turn45Mm: float = 0.1
     turn90Mm: float = 0.5
     viaMm: float = 5.0
@@ -55,6 +60,12 @@ class Knobs:
     thermalHard: bool = True     # other nets may not cross those corridors at all (except
                                  # within 0.3 mm of their own pads, to get out of a pin row)
     fanoutViaGapMm: float = 0.25 # bare board between a GND fanout via's ring and any pad edge
+    viaPadGapMm: float = 0.2     # bare board between any via's ring and any pad edge, its own
+                                 # net's too (a via crowding a pad, or in it, reads as a defect:
+                                 # the Ambire signer's owner, 2026-10-25); GND fanouts use
+                                 # fanoutViaGapMm
+    hopMaxMm: float = 6.0        # a route that drops a layer and comes straight back within
+                                 # this much is laid on its own layer when that fits (was 1 mm)
     fanoutInsideMult: float = 3.0  # a fanout pays this much more where its via does not belong:
                                  # inside a small part's outline (via on the far side), or just
                                  # outside a chip's pin ring (via inside the ring, under the body)
@@ -64,10 +75,26 @@ class Knobs:
                                  # via only if the pour misses them; "none" = every pad takes
                                  # the pour, stitching feeds it and a pad it misses is reported.
                                  # Pads of plane nets with no outer pour always get their via.
+    gndRepair: str = "report"    # under fanoutParts "none", a GND pad the pour misses after
+                                 # routing: "report" lists it and adds no copper (the designer
+                                 # decides; the Ambire signer's owner, 2026-10-23: router GND
+                                 # tracks are slop); "join" ties it: a track to the pour, a via
+                                 # in an exposed pad or a chip's pin ring, a via beside it last
     blockLayer: str = "free"     # "own": wiring inside a block stays on its parts' layer, the
                                  # other outer layer is left to the bundles (relaxed only for a
                                  # connection that cannot be routed that way)
     bodyMinAreaMm2: float = 40.0
+    jumps: bool = True           # a signal may pass under a two-pad part (an 0402 resistor),
+                                 # straight between its pads, at exact clearance: a person's
+                                 # "jump" (the Ambire signer's owner, 2026-10-23)
+    jumpMult: float = 1.3        # cost of a cell in such a jump channel
+    nudge: bool = False          # the designer's copper may be nudged aside, the way a person
+                                 # makes room: a blocking piece is lifted, the blocked route laid,
+                                 # and the piece laid again along its old path (Router.nudge)
+    nudgeLenSlack: float = 1.3   # a nudged piece may grow to this much of its length ...
+    nudgeLenAddMm: float = 1.0   # ... plus this, on its own layers, with no more vias
+    nudgeHug: float = 0.25       # cost of a cell near the piece's old path, while re-laying it
+    nudgeMaxPieces: int = 3      # most pieces one route or pair may nudge
     stitchPitchMm: float = 4.0
     stitch: bool = True          # stitch the outer ground pours to the plane after routing
     stitchPadGapMm: float = 0.5  # bare board between a stitching or return via and any pad
@@ -161,6 +188,7 @@ class Conn:
     pairLeader: object = None # set on a pair's second net: the first net's connection
     pairMate: object = None   # both nets of a pair: the other one's connection
     pairTried: bool = False   # the pair was already tried together (see Router.routePair)
+    pairNudgeTried: bool = False  # ... and with the designer's copper movable (Router.routePairNudged)
     escapes: object = None    # a pair's reserved escapes (see reserveEscapes)
     deferred: bool = False    # a GND fanout left to the pour unless the pour misses the pad
     layerLock: int = -1       # the only layer this connection may use (-1: any)
@@ -198,7 +226,9 @@ class Router:
         self.log = log
         self.kernel = native.kernel
         dc = model.classes["Default"].clearance
-        self.sp = Space(model.outline, self.k.grid, self.k.margin, model.edgeClearance, dc)
+        self.NL = len(KICAD_LAYERS)
+        self.allLayers = tuple(range(self.NL))
+        self.sp = Space(model.outline, self.k.grid, self.k.margin, model.edgeClearance, dc, self.NL)
         self.sp.defaultClearance = dc
         self.netId = {n: i + 1 for i, n in enumerate(sorted(model.netClass))}
         self.netName = {i: n for n, i in self.netId.items()}
@@ -217,16 +247,33 @@ class Router:
         self.children = {}
         self.netItems = {}
         self.flowNets = set()      # power nets whose current is planned from flows
+        self.txn = None            # what a transaction ripped and laid (begin / rollback)
+        self.nudges = 0            # nudges of the designer's copper so far (no snapshot spans one)
         self.flowFloor = {}        # net: the narrowest its current-carrying copper may be (flows)
         self.inputNets = set()     # power nets that come in off a connector (flows)
-        self.hist = np.zeros((NLAYERS, self.sp.H, self.sp.W), np.float32)
+        self.powerLayers = {}      # plane layer: power nets the design rules let run on it
+        self.hist = np.zeros((self.NL, self.sp.H, self.sp.W), np.float32)
         self.stats = {"searches": 0, "searchS": 0.0, "costS": 0.0, "commitS": 0.0,
                       "floodS": 0.0, "apart": 0, "walledIn": 0, "apartWhy": {}}
         self.walledIn = False   # the last search failed and no larger window can do better
         self.corridors = None      # Corridors planner, once the bundle phase starts
-        # each outer layer's main diagonal (corridors.py axis numbering); the other diagonal
-        # costs extra on it, so the two layers run their long wiring crosswise
+        # the stack: inner layers that hold a plane (the board's own zones, else the default
+        # stack) stay planes, every other layer carries signals
+        planeLayers = getattr(model, "planeLayers", None)
+        if planeLayers is None:
+            planeLayers = {l: {"GND"} for l in defaultPlaneLayers(self.NL)}
+        self.planeLayers = planeLayers
+        self.signalLayers = [l for l in PHYSICAL if l not in planeLayers]   # stack order
+        # each signal layer's main direction (corridors.py axis numbering): the outer layers
+        # run opposite diagonals, the inner signal layers alternate horizontal and vertical
+        # starting along the board's long side; running along the opposite axis costs extra
         self.mainAxis = {F: 3, B: 1}
+        minx, miny, maxx, maxy = model.outline.bounds
+        axis = 0 if maxx - minx >= maxy - miny else 2
+        for l in self.signalLayers:
+            if l not in (F, B):
+                self.mainAxis[l] = axis
+                axis = 2 - axis
         self.asForeign = False     # while True, new track items belong to no net (see trackItem)
         self.entryWide = False     # set by entryLegs: its legs are checked at the full width
         self.pairCrossed = False   # set by layPair: the last centreline would cross the pair
@@ -235,6 +282,10 @@ class Router:
         self.existingItems = {}    # rid (< 0) -> its items
         self.softPieces = set()    # rids of existing pieces an earlier router run drew
         self.droppedUuids = set()  # board items of soft pieces ripped this run
+        self.nudgeAttract = {}     # net -> [(layers, geom)]: the old path a nudged piece is re-laid along
+        self.nudged = []           # nets of the designer's copper nudged aside this run
+        self.nudgeRefused = set()  # (connection id, pieces) whose nudge did not hold: not tried again
+        self.movable = False       # set during a pair search that may pass the designer's copper
         self.allConns = []         # every planned connection (a ripped soft piece's are re-queued)
         self.padsOfRef = {}
         for pad in model.pads:
@@ -306,9 +357,12 @@ class Router:
         # the net class's track width is the designer's floor: a current only widens it
         classWidth = max(self.m.classes[base.cls].width, base.narrow)
         if conn.amps <= 0:
-            if conn.net in self.flowNets:  # a tap on a planned power net carries nothing
-                return NetRule(classWidth, base.narrow, base.clearance, base.viaDia,
-                               base.viaDrill, base.cls)
+            if conn.net in self.flowNets:
+                # a tap on a planned power net carries nothing (a gate hold, a sense pin):
+                # the class width, but a signal's via
+                sig = self.m.classes["Default"]
+                return NetRule(classWidth, base.narrow, base.clearance, sig.viaDia,
+                               sig.viaDrill, base.cls)
             return base
         need = ipcWidth(conn.amps, self.k)
         width = max(base.width, need, self.flowFloor.get(conn.net, 0.0))
@@ -347,7 +401,7 @@ class Router:
         for (x, y, r, hnet) in self.m.holes:
             geom = Point(x, y).buffer(r * CIRC, 16)
             hid = self.netId[hnet] if hnet else HARD
-            it = Item(0, hid, "hole", tuple(range(NLAYERS)), geom, 0.0, pts=((x, y),), drill=2 * r)
+            it = Item(0, hid, "hole", self.allLayers, geom, 0.0, pts=((x, y),), drill=2 * r)
             sp.add(it)
             win, mask = sp.rasterMask(geom)
             if mask.size:
@@ -356,15 +410,15 @@ class Router:
             if hc > 0 and hid == HARD:
                 win, mask = sp.rasterMask(geom, hc)
                 i0, j0, i1, j1 = win
-                for l in range(NLAYERS):
+                for l in range(self.NL):
                     sp.occ[l, i0:i1, j0:j1][mask & (sp.occ[l, i0:i1, j0:j1] == 0)] = HARD
                     sp.fixed[l, i0:i1, j0:j1][mask & (sp.fixed[l, i0:i1, j0:j1] == 0)] = HARD
-        edge = Item(0, HARD, "edge", tuple(range(NLAYERS)), self.m.outline.boundary, 0.0)
+        edge = Item(0, HARD, "edge", self.allLayers, self.m.outline.boundary, 0.0)
         sp.add(edge)
         for shape in self.m.edgeShapes:
             # an outline that does not close still has edges (holes, cut-outs): fixed copper
             # of no net at the edge clearance
-            sp.add(Item(0, HARD, "copper", tuple(range(NLAYERS)), shape, self.m.edgeClearance, tag="edge"))
+            sp.add(Item(0, HARD, "copper", self.allLayers, shape, self.m.edgeClearance, tag="edge"))
         for shape, layers, net in self.m.copper:
             # copper text, logos and shapes: fixed copper every route must clear (a track
             # through a copper-layer label shorts to it)
@@ -397,18 +451,84 @@ class Router:
                 self.ruleAreas[i0:i1, j0:j1] |= mask
         self.loadStrategyRasters()
 
+    def findJumpChannels(self):
+        """Gaps a signal may cross under a two-pad SMD part (resistor, capacitor): the
+        straight line midway between the pads' facing edges, across the pads' common
+        width plus a lead-in at each end. A person routes a 0.15 mm track under an 0402
+        (0.48 mm between its pads) with 0.165 mm either side: legal at the design
+        clearance, but not with the search's safety margin on top, so these channels are
+        judged at exact clearance, one grid column wide. Only parts square to the grid:
+        a column of cell centres then lies within half a cell of the line."""
+        out = []
+        for fp in self.m.footprints.values():
+            pads = fp.pads
+            if len(pads) != 2 or not all(p.smd for p in pads):
+                continue
+            a, b = pads
+            layers = [l for l in a.layers if l in (F, B) and l in b.layers]
+            if not layers:
+                continue
+            (ax, ay), (bx, by) = a.center, b.center
+            dx, dy = bx - ax, by - ay
+            L = math.hypot(dx, dy)
+            if L < 1e-6 or min(abs(dx), abs(dy)) > 1e-3:   # not square to the grid
+                continue
+            ux, uy = dx / L, dy / L                         # pad to pad
+            vx, vy = -uy, ux                                # across the gap
+            pa = [((x - ax) * ux + (y - ay) * uy, (x - ax) * vx + (y - ay) * vy) for x, y in a.poly.exterior.coords]
+            pb = [((x - ax) * ux + (y - ay) * uy, (x - ax) * vx + (y - ay) * vy) for x, y in b.poly.exterior.coords]
+            s1, s2 = max(u for u, _ in pa), min(u for u, _ in pb)
+            v0 = max(min(v for _, v in pa), min(v for _, v in pb))
+            v1 = min(max(v for _, v in pa), max(v for _, v in pb))
+            if s2 - s1 <= 0 or v1 <= v0:
+                continue
+            uc = (s1 + s2) / 2
+            out.append(dict(ref=fp.ref, layers=layers, gap=s2 - s1, nets={a.net, b.net},
+                            pads=(a, b), origin=(ax, ay), u=(ux, uy), v=(vx, vy), uc=uc, v0=v0, v1=v1))
+        return out
+
+    def jumpMask(self, conn, rule, l, win):
+        """Cells of the jump channels this connection may use on layer l, within win."""
+        i0, j0, i1, j1 = win
+        mask = np.zeros((i1 - i0, j1 - j0), bool)
+        if conn.kind != "sig":
+            return mask
+        for jc in self.jumpChannels:
+            if l not in jc["layers"] or conn.net in jc["nets"]:
+                continue
+            clr = max([rule.clearance] + [self.rules[n].clearance if n in self.rules else self.sp.defaultClearance
+                                          for n in jc["nets"]])
+            slack = jc["gap"] / 2 - rule.width / 2 - clr
+            if slack < 0:
+                continue
+            ax, ay = jc["origin"]
+            (ux, uy), (vx, vy) = jc["u"], jc["v"]
+            lead = rule.width / 2 + clr + self.k.margin      # out past the pads' ends
+            p = lambda vv: (ax + jc["uc"] * ux + vv * vx, ay + jc["uc"] * uy + vv * vy)
+            cwin, cells = self.sp.segMask(p(jc["v0"] - lead), p(jc["v1"] + lead), slack)
+            c0, d0 = max(cwin[0], i0), max(cwin[1], j0)
+            c1, d1 = min(cwin[2], i1), min(cwin[3], j1)
+            if c1 <= c0 or d1 <= d0:
+                continue
+            mask[c0 - i0:c1 - i0, d0 - j0:d1 - j0] |= cells[c0 - cwin[0]:c1 - cwin[0], d0 - cwin[1]:d1 - cwin[1]]
+        return mask
+
     def loadStrategyRasters(self):
-        """Human conventions as rasters: no foreign copper under module/antenna bodies,
-        keep GND thermal spokes free, and a static distance-to-hole field."""
+        """Human conventions as rasters: no foreign track under module/antenna bodies on
+        their own side and no via under an antenna (a via under a module is fine wherever
+        its pads leave room: designers put them there, and mark the places they do not
+        want one with a keep-out zone), keep GND thermal spokes free, and a static
+        distance-to-hole field."""
         sp, k = self.sp, self.k
-        self.bodyKeep = np.zeros((NLAYERS, sp.H, sp.W), bool)
+        self.bodyKeep = np.zeros((self.NL, sp.H, sp.W), bool)
         self.bodyViaKeep = np.zeros((sp.H, sp.W), bool)
         self.bodies = []
         for fp in self.m.footprints.values():
             crt = fp.courtyard
             if crt is None or crt.is_empty:
                 continue
-            if fp.ref.startswith("ANT"):
+            antenna = fp.ref.startswith("ANT")
+            if antenna:
                 body = crt                      # the antenna owns its whole courtyard
             elif crt.area >= k.bodyMinAreaMm2:
                 body = crt.buffer(-1.0)         # under a module/connector body
@@ -420,8 +540,10 @@ class Router:
             win, mask = sp.rasterMask(body)
             i0, j0, i1, j1 = win
             self.bodyKeep[fp.side, i0:i1, j0:j1] |= mask
-            self.bodyViaKeep[i0:i1, j0:j1] |= mask
-        self.thermalCost = np.zeros((NLAYERS, sp.H, sp.W), np.float32)
+            if antenna:
+                self.bodyViaKeep[i0:i1, j0:j1] |= mask
+        self.jumpChannels = self.findJumpChannels() if k.jumps else []
+        self.thermalCost = np.zeros((self.NL, sp.H, sp.W), np.float32)
         for pad in self.m.nets.get("GND", []) if "GND" in self.planeNets else []:
             if not pad.smd:
                 continue
@@ -582,6 +704,18 @@ class Router:
         nearPad = u8(padDist < 0.3) if hard else None
         escape = u8(escape)
         for li, l in enumerate(layers):
+            mult = 1.0
+            if conn.prefLayer >= 0 and l != conn.prefLayer:
+                mult = k.otherLayerMult
+            jump = self.jumpMask(conn, rule, l, win) if self.jumpChannels else None
+            if jump is not None and jump.any():
+                # a jump (a signal passing between a two-pad part's pads) is rare: this layer
+                # is built term by term, the way the kernel does it, plus the jump
+                cost[li], wideOk[li] = self.jumpLayerCost(conn, rule, l, li, win, nid, nets, negotiate,
+                                                          neckZone, escape, padDist, plane, hug, pair,
+                                                          jump, rW, rN, m, mult)
+                self.nudgeHugCells(conn, l, win, cost[li])
+                continue
             dAll = np.ascontiguousarray(self.clearDist(nid, l, win, rule.clearance, nets=nets, need=rW), np.float32)
             # negotiation: routes in the way will be ripped, so width is judged against fixed
             # copper only, and cells open only on that account pay the negotiation penalty
@@ -594,12 +728,9 @@ class Router:
                     front |= cells
             if front.any():   # a keep-out: the track's edge, not its centre, stays out
                 frontNear = u8(edtNear(front, sp.capCells(rule.width / 2 + m)) * g < rule.width / 2 + m)
-            mult = 1.0
-            if conn.prefLayer >= 0 and l != conn.prefLayer:
-                mult = k.otherLayerMult
             inside = None
-            if conn.corridor is not None and l in (F, B):
-                inside = u8(self.corridors.fine(conn.corridor, 0 if l == F else 1, win))
+            if conn.corridor is not None and l in self.corridors.index:
+                inside = u8(self.corridors.fine(conn.corridor, self.corridors.index[l], win))
             body = None if plane else self.boardRaster(self.bodyKeep, bool)[l, i0:i1, j0:j1]
             thermal = None if plane else self.boardRaster(self.thermalCost, np.float32)[l, i0:i1, j0:j1]
             # everything a cell's cost is made of, in one pass (see layerCost in astar.c)
@@ -611,6 +742,7 @@ class Router:
                 ptr(hug[0][li]) if hug is not None else None, ptr(hug[1][li]) if hug is not None else None,
                 k.attractMult, k.hugMult, ptr(pair[0][li]) if pair is not None else None, k.pairMult,
                 ptr(inside), k.corridorOut, 1.0 + k.negotiatePenalty, cost[li].ctypes.data, wideOk[li].ctypes.data)
+            self.nudgeHugCells(conn, l, win, cost[li])
         # own pad interiors: always enterable by a track that stays inside the pad
         for it in endPads:
             wwin, mask = self.cachedMask(it, f"inner:{rule.narrow}")
@@ -642,6 +774,9 @@ class Router:
         # one cell of raster slack: a pad corner can rasterise one cell short
         padGap = rv + 0.03 + g * math.sqrt(2) + extraMargin
         viaok &= sp.maskDist(sp.smdPad, win, pred=lambda a: sp.ownedBy(a, nets), need=padGap) >= padGap
+        if k.viaPadGapMm > 0:
+            # not in a ball grid: a fanout via between balls is how a BGA is escaped
+            viaok &= (self.padEdgeDist[i0:i1, j0:j1] >= rv + k.viaPadGapMm + g) | self.gridArea()[i0:i1, j0:j1]
         viaok &= self.holeDist[i0:i1, j0:j1] >= rule.viaDrill / 2 + self.m.minHoleToHole + m
         viaGap = rule.viaDrill + self.m.minHoleToHole + m
         viaok &= sp.maskDist(sp.viaAt, win, pred=lambda a: sp.ownedBy(a, nets), need=viaGap) >= viaGap
@@ -673,6 +808,78 @@ class Router:
             raise TypeError(f"board raster must be C-contiguous {np.dtype(dtype)} (..., {self.sp.H}, {self.sp.W}); "
                             f"got {a.dtype} {a.shape} contiguous={a.flags.c_contiguous}")
         return a
+
+    def jumpLayerCost(self, conn, rule, l, li, win, nid, nets, negotiate, neckZone, escape, padDist, plane,
+                      hug, pair, jump, rW, rN, m, mult):
+        """One layer's (cost, wideOk) built term by term, for a layer a jump crosses: the
+        same terms as the layerCost kernel, plus the jump's cells (open at exact clearance
+        between the two pads it passes, at jumpMult)."""
+        sp, k, g = self.sp, self.k, self.k.grid
+        i0, j0, i1, j1 = win
+        h, w = i1 - i0, j1 - j0
+        escape = escape.astype(bool)
+        dAll = self.clearDist(nid, l, win, rule.clearance, nets=nets)
+        wide = dAll >= rW
+        ok = wide | (neckZone & (dAll >= rN))
+        soft = None
+        if negotiate:
+            # routes in the way will be ripped: judge width against fixed copper only
+            dFix = self.clearDist(nid, l, win, rule.clearance, fixedOnly=True, nets=nets)
+            okFix = (dFix >= rW) | (neckZone & (dFix >= rN))
+            soft = okFix & ~ok
+            ok = okFix
+            wide = dFix >= rW
+        # the two pads a jump passes are rasterised, so they read up to a cell nearer than
+        # they are; anything else must still clear the full rule
+        d = dFix if negotiate else dAll
+        ok |= jump & (d >= rule.width / 2 + rule.clearance - g)
+        ok &= ~sp.trackKeep[l, i0:i1, j0:j1]
+        front = np.zeros((h, w), bool)
+        for fl, cells in self.frontsIn(win):
+            if fl == l:
+                front |= cells
+        if front.any():   # a keep-out: the track's edge, not its centre, stays out
+            ok &= edt(front) * g >= rule.width / 2 + m
+        if not plane:
+            ok &= ~(self.bodyKeep[l, i0:i1, j0:j1] & ~escape)
+            if k.thermalHard:
+                ok &= ~(self.thermalCost[l, i0:i1, j0:j1] > 0) | (padDist < 0.3)
+        c = np.full((h, w), mult, np.float32)
+        c += self.hist[l, i0:i1, j0:j1]
+        if not plane:
+            c += self.thermalCost[l, i0:i1, j0:j1]
+        if hug is not None:
+            own, other = hug
+            c[own[li]] *= k.attractMult
+            c[other[li] & ~own[li]] *= k.hugMult
+        if pair is not None:
+            c[pair[0][li]] *= k.pairMult
+        if conn.corridor is not None and l in self.corridors.index:
+            inside = self.corridors.fine(conn.corridor, self.corridors.index[l], win)
+            c[~inside & ~escape] *= k.corridorOut
+        if soft is not None:
+            c[soft] *= (1.0 + k.negotiatePenalty)
+        c[jump] *= k.jumpMult
+        c[~ok] = -1
+        return c, wide
+
+    def nudgeHugCells(self, conn, l, win, cost):
+        """Cells near where a nudged piece of the net used to run cost nudgeHug times less
+        (in place; blocked cells stay blocked)."""
+        old = self.nudgeAttract.get(conn.net)
+        if not old:
+            return
+        sp = self.sp
+        i0, j0, i1, j1 = win
+        near = np.zeros(cost.shape, bool)
+        for lays, geom in old:
+            if l not in lays:
+                continue
+            aw, am = sp.rasterMask(geom, 0.35)
+            c0, d0, c1, d1 = max(aw[0], i0), max(aw[1], j0), min(aw[2], i1), min(aw[3], j1)
+            if c1 > c0 and d1 > d0:
+                near[c0 - i0:c1 - i0, d0 - j0:d1 - j0] |= am[c0 - aw[0]:c1 - aw[0], d0 - aw[1]:d1 - aw[1]]
+        cost[near & (cost > 0)] *= self.k.nudgeHug
 
     def pairBand(self, conn, rule, win, layers):
         """For a differential pair net whose partner is already routed: cells at the pair
@@ -753,7 +960,14 @@ class Router:
                 if inner.is_empty:
                     inner = Point(item.pad.center).buffer(sp.g * 0.8)
                 cache[key] = sp.rasterMask(inner)
-            else:  # land on a pad: anywhere on its copper
+            elif not item.geom.contains(Point(item.pad.center)):
+                # a pad with no copper at its centre (a ring around a microphone's sound
+                # port): no entry leg pulls the end to the centre, so it must land a little
+                # in from the edge, inside KiCad's outline too (ours is rounded outward)
+                land = item.geom.buffer(-0.03)
+                win, mask = sp.rasterMask(land) if not land.is_empty else (None, np.zeros(0, bool))
+                cache[key] = (win, mask) if mask.size and mask.any() else self.cachedMask(item, "copper")
+            else:  # land on a pad: anywhere on its copper (the entry leg goes on to the centre)
                 cache[key] = self.cachedMask(item, "copper")
         return cache[key]
 
@@ -814,8 +1028,11 @@ class Router:
                     return it.pad.ref in ends
                 r = self.routes.get(it.route)
                 return r is not None and r.conn.amps >= conn.amps - 1e-6
-            srcItems = [it for it in srcItems if okLand(it)] or srcItems
-            dstItems = [it for it in dstItems if okLand(it)] or dstItems
+            # nothing of the component qualifies: its own end pad, never a tap (the Ambire
+            # signer's BAT_N ran the cell's current through a 0.15 mm sense tap)
+            srcItems = [it for it in srcItems if okLand(it)] or self.padItems(conn.a)
+            if not toPlane:
+                dstItems = [it for it in dstItems if okLand(it)] or self.padItems(conn.b)
         win = sp.winFor(bounds, winPad)
         self.walledIn = False
         t0 = time.perf_counter()
@@ -986,13 +1203,17 @@ class Router:
             cells.append((layers[li], i + win[0], j + win[1], bool(wideOk[li, i, j])))
         return cells, terminalVia
 
+    @staticmethod
+    def layerName(l):
+        return LAYER_NAMES[l]
+
     def layerDir(self, layers):
         """Extra cost per unit length along each axis, per search layer: the diagonal that
         is the other outer layer's main direction."""
         out = np.zeros((len(layers), 4), np.float32)
         for li, l in enumerate(layers):
             if l in self.mainAxis:
-                out[li, 4 - self.mainAxis[l]] = self.k.againstCost
+                out[li, (self.mainAxis[l] + 2) % 4] = self.k.againstCost
         return out
 
     # ---- geometry ----------------------------------------------------------------------
@@ -1037,7 +1258,7 @@ class Router:
 
     def viaItem(self, net, p, rule, rid):
         geom = Point(p).buffer(rule.viaDia / 2 * CIRC, 16)
-        return Item(0, self.netId[net], "via", tuple(range(NLAYERS)), geom, rule.clearance,
+        return Item(0, self.netId[net], "via", self.allLayers, geom, rule.clearance,
                     width=rule.viaDia, pts=(p,), drill=rule.viaDrill, route=rid)
 
     def check(self, it, ignore=()):
@@ -1220,6 +1441,52 @@ class Router:
         out.sort(key=lambda e: e[0])
         return out
 
+    def viaOntoTrack(self, conn, res, runs, rule):
+        """A route that ends (or starts) with a via landing on another track of its net,
+        off that track's centreline: the via and the piece before it slide onto the
+        centreline (KiCad warns about a track that is not centred on a via)."""
+        runs = list(runs)
+        for end in (-1, 0):
+            if len(runs) < 2 or len(runs[end][1]) != 1 or (end == -1 and res["terminalVia"]):
+                continue
+            lyr, pts1, w1 = runs[end]
+            items = res["dstItems"] if end == -1 else res["srcItems"]
+            p = pts1[0]
+            owner = next((it for it in items if lyr in it.layers and it.kind == "track"
+                          and it.geom.buffer(1e-3).contains(Point(p))), None)
+            if owner is None:
+                continue
+            k = -2 if end == -1 else 1
+            lyr0, pts0, w0 = runs[k]
+            seq = pts0 if end == -1 else pts0[::-1]
+            moved = self.slideOnto(conn, lyr0, seq, owner, rule)
+            q = moved[-1]
+            if q == seq[-1] or self.check(self.viaItem(conn.net, q, rule, 0)):
+                continue
+            runs[k] = (lyr0, moved if end == -1 else moved[::-1], w0)
+            runs[end] = (lyr, [q], w1)
+        return runs
+
+    def slideOnto(self, conn, layer, pts, track, rule):
+        """A run that ends inside another track's copper but off its centreline (no leg
+        long enough fitted) is slid along its own last piece onto that centreline: KiCad
+        joins a track end to another track only there. Returns the points (unchanged when
+        the slid piece does not fit)."""
+        if len(pts) < 2:
+            return pts
+        p, prev = pts[-1], pts[-2]
+        if LineString(track.pts).distance(Point(p)) < 1e-4:
+            return pts
+        h = self.heading(prev, p)
+        best = None
+        for d, q in self.octilinearHits(prev, *track.pts):
+            if self.heading(prev, q) == h and (best is None or abs(math.dist(prev, q) - math.dist(prev, p))
+                                               < abs(math.dist(prev, best) - math.dist(prev, p))):
+                best = q
+        if best is None or math.dist(prev, best) < 1e-6 or not self.segOk(conn, layer, prev, best, rule.narrow, rule):
+            return pts
+        return pts[:-1] + [best]
+
     def entryLegs(self, conn, layer, p, items, rule):
         """Points that take a route end on to the centre of its pad (or the centreline of
         the track / the via it lands on), straight or with one bend, and the item it lands
@@ -1229,7 +1496,9 @@ class Router:
                 continue
             if it.kind == "pad":
                 c = it.pad.center
-                if c == p:
+                if c == p or not it.geom.contains(Point(c)):
+                    # already there, or a pad with no copper at its centre (a ring around a
+                    # microphone's sound port): the end stays where it landed, on the copper
                     return [], it
                 # the last leg along the pad's long axis, as a person draws it, at full
                 # width unless the pad is narrower than the track (then at the pad's width,
@@ -1280,6 +1549,7 @@ class Router:
     def buildItems(self, conn, res, rid):
         rule = res["rule"]
         runs, _ = self.pathToGeometry(conn, res)
+        runs = self.viaOntoTrack(conn, res, runs, rule)
         items = []
         tight = []
         for ri, (layer, pts, wide) in enumerate(runs):
@@ -1289,6 +1559,8 @@ class Router:
                 e, owner = self.entryLegs(conn, layer, pts[0], res["srcItems"], rule)
                 res["srcOwner"] = owner
                 onTrack[0] = owner is not None and owner.kind == "track"
+                if onTrack[0] and not e:
+                    pts = self.slideOnto(conn, layer, pts[::-1], owner, rule)[::-1]
                 pts = e[::-1] + pts
                 wide = [self.entryWide] * len(e) + wide
             if ri == len(runs) - 1 and not res["terminalVia"]:
@@ -1296,6 +1568,8 @@ class Router:
                 e, owner = self.entryLegs(conn, layer, pts[-1], res["dstItems"], rule)
                 res["dstOwner"] = owner
                 onTrack[1] = owner is not None and owner.kind == "track"
+                if onTrack[1] and not e:
+                    pts = self.slideOnto(conn, layer, pts, owner, rule)
                 pts = pts + e
                 wide = wide + [self.entryWide] * len(e)
             raw = list(pts)
@@ -1344,14 +1618,14 @@ class Router:
 
         def clean(pts):
             return all(self.octilinear(a, b) and math.dist(a, b) > 1e-6 for a, b in zip(pts, pts[1:]))
-        # a hop: down a layer and back up within a millimetre, where staying would do
+        # a hop: down a layer and back up within hopMaxMm, where staying would do
         k = 0
         while k + 2 < len(tight):
             la, A, wa = tight[k]
             lm, Mp, wm = tight[k + 1]
             lc, C, wc = tight[k + 2]
             hop = sum(math.dist(a, b) for a, b in zip(Mp, Mp[1:]))
-            if la == lc and A and C and hop < 1.0:
+            if la == lc and A and C and hop < self.k.hopMaxMm:
                 P, Q = A[-1], C[0]
                 link = None
                 for corner in self.legs(P, Q):
@@ -1457,10 +1731,15 @@ class Router:
         planned connections of its net that it served come back."""
         ripped = [] if ripped is None else ripped
         if rid < 0:
+            if self.txn is not None:
+                self.txn["lossy"] = True   # the designer's or an earlier run's copper
             return self.ripSoft(rid, ripped)
         r = self.routes.pop(rid, None)
         if r is None:
             return ripped
+        if self.txn is not None and rid < self.txn["start"]:
+            r.oldItems = [self.sp.items[i] for i in r.items]
+            self.txn["ripped"].append(r)
         for iid in r.items:
             it = self.sp.remove(iid)
             self.netItems.get(it.net, set()).discard(iid)
@@ -1484,11 +1763,15 @@ class Router:
             existing=dict(self.existing),
             existingItems={rid: list(its) for rid, its in self.existingItems.items()},
             softPieces=set(self.softPieces),
-            droppedUuids=set(self.droppedUuids))
+            droppedUuids=set(self.droppedUuids),
+            nudges=self.nudges)
 
     def restoreSnapshot(self, snap):
         """Put the routed state of `snap` back: routes made since are removed, routes ripped
-        since are laid again with their exact items. Returns (removed, restored) counts."""
+        since are laid again with their exact items. Returns (removed, restored) counts, or
+        None when the designer's copper was nudged since (that cannot be put back)."""
+        if snap["nudges"] != self.nudges:
+            return None
         want = snap["routes"]
         removed = restored = 0
         for rid in list(self.routes):
@@ -1543,6 +1826,26 @@ class Router:
                 tgt = ("plane", net) if c.b is None else ("pad", c.b.pid)
                 n += find(("pad", c.a.pid)) != find(tgt)
         return n
+
+    def begin(self):
+        """Start remembering what is ripped and laid, so it can all be undone (rollback)."""
+        self.txn = {"start": self.nextRid, "ripped": [], "lossy": False}
+
+    def commitTxn(self):
+        self.txn = None
+
+    def rollback(self):
+        """Undo everything since begin(): the routes laid since are ripped and the routes
+        ripped since are put back as they were. False (and nothing undone) when copper that
+        is not a route of this run was ripped or nudged in the meantime."""
+        txn, self.txn = self.txn, None
+        if txn is None or txn["lossy"]:
+            return False
+        for rid in sorted((r for r in self.routes if r >= txn["start"]), reverse=True):
+            self.rip(rid)
+        for r in txn["ripped"]:
+            self.restore(r)
+        return True
 
     # ---- cleanup -----------------------------------------------------------------------
     def routeCost(self, rid):
@@ -1680,7 +1983,9 @@ class Router:
             return None
         home = c.a.side
         items = [self.sp.items[i] for i in r.items]
-        away = [it for it in items if it.kind == "track" and it.layers[0] != home]
+        # a power net's run on its inner power layer is its trunk, not a hop
+        away = [it for it in items if it.kind == "track" and it.layers[0] != home
+                and it.layers[0] not in self.powerLayers]
         if not away or not any(it.kind == "via" for it in items):
             return None
         blockers = set()
@@ -1788,6 +2093,29 @@ class Router:
         return bad
 
     # ---- copper already on the board ----------------------------------------------------------
+    def keepTracksOut(self, poly, layer):
+        """Keep every track off poly on one layer (as a keep-out zone does); returns what
+        dropKeep() needs to undo it."""
+        sp = self.sp
+        it = Item(0, HARD, "keepout", (layer,), poly, 0.0, noTracks=True)
+        it.iid = sp.nextId
+        sp.nextId += 1
+        sp.items[it.iid] = it
+        sp.index(it, True)
+        win, mask = sp.rasterMask(poly, 0.25 + self.k.margin)
+        i0, j0, i1, j1 = win
+        before = sp.trackKeep[layer, i0:i1, j0:j1].copy()
+        sp.trackKeep[layer, i0:i1, j0:j1] |= mask
+        return it, layer, win, before
+
+    def dropKeep(self, keep):
+        it, layer, (i0, j0, i1, j1), before = keep
+        self.sp.index(it, False)
+        self.sp.items.pop(it.iid, None)
+        self.sp.trackKeep[layer, i0:i1, j0:j1] = before
+
+    TOUCH_MM = 0.002   # copper overlapping less than this only touches
+
     def loadExisting(self, tracks, vias, soft=frozenset()):
         """Tracks [(net, layer, p1, p2, width, uuid)] and vias [(net, p, dia, drill, uuid)]
         already on the board, as fixed copper: nothing may cross them, negotiation never
@@ -1812,7 +2140,7 @@ class Router:
             nid = self.netId.get(net, HARD)
             cl = self.rules[net].clearance if net in self.rules else self.sp.defaultClearance
             uid = v[4] if len(v) > 4 else None
-            items.append(Item(0, nid, "via", tuple(range(NLAYERS)), Point(p).buffer(dia / 2 * CIRC, 16), cl,
+            items.append(Item(0, nid, "via", self.allLayers, Point(p).buffer(dia / 2 * CIRC, 16), cl,
                               width=dia, pts=(p,), drill=drill, tag="soft" if uid in soft else "existing"))
             items[-1].uuid = uid
         for it in items:
@@ -1831,12 +2159,15 @@ class Router:
             find(it.iid)
             if it.net == HARD:
                 continue
-            anchors = [(it.layers[0], q) for q in it.pts] if it.kind == "track" else \
-                [(l, it.pts[0]) for l in it.layers]
-            for l, q in anchors:
-                pt = Point(q)
-                for o in self.sp.query([l], (q[0], q[1], q[0], q[1])):
-                    if o.iid == it.iid or o.net != it.net or not o.geom.buffer(1e-3).contains(pt):
+            # joined the way KiCad joins copper: any overlap on a shared layer, not only a
+            # track end inside the other shape (a track whose width covers a pad's edge,
+            # a via whose rim overlaps a track). Copper that only touches is not joined;
+            # the shrink also takes off the CIRC margin round shapes are drawn with
+            core = it.geom.buffer(-self.TOUCH_MM)
+            for l in it.layers:
+                for o in self.sp.query([l], it.geom.bounds):
+                    if o.iid == it.iid or o.net != it.net or l not in o.layers \
+                            or not o.geom.intersects(core):
                         continue
                     if o.kind == "pad":
                         parent[find(it.iid)] = find(("pad", o.pad.pid))
@@ -1878,6 +2209,111 @@ class Router:
         track): rids. A ground piece without a pad is a stitching via."""
         return [rid for rid, (net, nodes) in self.existing.items()
                 if net not in self.outerPourNets and not any(n[0] == "pad" for n in nodes)]
+
+    def blocking(self, it):
+        """check(it), less the designer's copper a movable pair attempt may nudge aside."""
+        hits = self.check(it)
+        if self.movable:
+            hits = [o for o in hits if not (o.kind in ("track", "via") and o.route < 0 and self.nudgeable(o.route))]
+        return hits
+
+    def nudgeable(self, rid):
+        """A piece of the designer's copper the router may nudge aside: a signal's track
+        from one pad to another, nothing of the router's hanging off it, not half of a
+        differential pair (its partner would be left behind)."""
+        if rid >= 0 or rid in self.softPieces or rid not in self.existing or self.children.get(rid):
+            return False
+        net, nodes = self.existing[rid]
+        if net in self.planeNets or net in self.outerPourNets or self.powerClass(net):
+            return False
+        if any(c.net == net and c.pairMate is not None for c in self.allConns):
+            return False
+        return len(nodes) == 2 and all(n[0] == "pad" for n in nodes)
+
+    def markMovable(self):
+        """With the nudge knob: the designer's pieces that may be nudged are stamped like an
+        earlier run's copper (negotiation may pass them at a price) instead of fixed. Call
+        after planning (nudgeable needs the planned pairs). Returns how many."""
+        n = 0
+        for rid in list(self.existingItems):
+            if not self.nudgeable(rid):
+                continue
+            items = self.existingItems[rid]
+            for it in items:
+                self.sp.remove(it.iid)
+                self.netItems.get(it.net, set()).discard(it.iid)
+                it.tag, it.stamped = "movable", []
+                self.sp.add(it)
+                self.netItems.setdefault(it.net, set()).add(it.iid)
+            n += 1
+        return n
+
+    def nudge(self, pieces, place, log):
+        """Make way through the designer's copper the way a person nudges a trace aside.
+        The pieces are lifted, place() lays the blocked route(s) (it returns their rids, or
+        None), and each piece's connection is laid again with its old path made cheap. The
+        nudge holds only if every piece comes back on its own layers, with no more vias and
+        within nudgeLenSlack x its length + nudgeLenAddMm; otherwise everything is put back
+        as it was. True when it holds."""
+        k = self.k
+        if self.txn is not None:
+            self.txn["lossy"] = True   # the designer's copper moves: no undoing past this
+        self.nudges += 1               # nor putting a snapshot back (restoreSnapshot)
+        snap = {rid: (*self.existing[rid], list(self.existingItems[rid])) for rid in pieces}
+        freed = {}
+        for rid in pieces:
+            self.softPieces.add(rid)            # lifted like an earlier run's copper
+            freed[rid] = self.ripSoft(rid, [])
+        placed = place()
+        laid, why = [], ""
+        ok = placed is not None
+        if not ok:
+            why = "the blocked route did not lay"
+        for rid, (net, nodes, items) in snap.items():
+            if not ok:
+                break
+            old = sum(math.dist(*it.pts) for it in items if it.kind == "track")
+            oldVias = sum(1 for it in items if it.kind == "via")
+            layers = sorted({l for it in items if it.kind == "track" for l in it.layers})
+            self.nudgeAttract[net] = [(it.layers, it.geom) for it in items]
+            try:
+                for c in freed[rid]:
+                    st, _ = self.route(c, layers, (2.0, 6.0))
+                    if st != "ok" or not self.connected(c):
+                        ok, why = False, f"{net} could not be laid again"
+                        break
+                    if c.rid in self.routes:
+                        laid.append(c.rid)
+            finally:
+                self.nudgeAttract.pop(net, None)
+            if not ok:
+                break
+            new = [self.sp.items[i] for c in freed[rid] if c.rid in self.routes for i in self.routes[c.rid].items]
+            length = sum(math.dist(*it.pts) for it in new if it.kind == "track")
+            vias = sum(1 for it in new if it.kind == "via")
+            if length > old * k.nudgeLenSlack + k.nudgeLenAddMm or vias > oldVias or \
+                    not {l for it in new if it.kind == "track" for l in it.layers} <= set(layers):
+                ok, why = False, f"{net} would come back {length:.1f} mm / {vias} vias (was {old:.1f} / {oldVias})"
+        if ok:
+            self.nudged += [snap[rid][0] for rid in pieces]
+            log(f"nudge: {', '.join(snap[rid][0] for rid in pieces)} moved aside")
+            return True
+        for rid in laid + list(placed or []):
+            self.rip(rid)
+        for rid, (net, nodes, items) in snap.items():
+            for it in items:
+                it.stamped = []
+                it.route = rid
+                self.sp.add(it)
+                self.netItems.setdefault(it.net, set()).add(it.iid)
+                self.droppedUuids.discard(it.uuid)
+            self.existing[rid] = (net, nodes)
+            self.existingItems[rid] = items
+            self.softPieces.discard(rid)
+            for c in freed[rid]:
+                c.routed = True
+        log(f"nudge: not taken ({why})")
+        return False
 
     def dropExisting(self, rid):
         """Take a piece of existing copper out of the model; returns its board uuids."""
@@ -1957,14 +2393,32 @@ class Router:
                     v = via.pts[0]
                     if len(chain) == 1 and math.dist(end, ctr) < 1e-4 and self.octilinear(ctr, v):
                         continue
-                    other = B if layer == F else F
-                    tails = self.tracksAt(r, v, other)
-                    if any(len(self.tracksAt(r, v, other, {t.iid})) > 1 for t in tails):
+                    # the route carries on from the via on whichever layers it does (the
+                    # other outer layer, or an inner signal layer): each of those tails is
+                    # drawn again from the moved via on its own layer
+                    tails = [(t, l2) for l2 in self.allLayers if l2 != layer for t in self.tracksAt(r, v, l2)]
+                    if any(len(self.tracksAt(r, v, l2, {t.iid})) > 1 for t, l2 in tails):
                         continue
-                    if any(self.joinedByOthers(t, r) for t in tails):
+                    if any(self.joinedByOthers(t, r) for t, _ in tails):
                         continue
-                    farEnds = [t.pts[1] if math.dist(t.pts[0], v) < 1e-4 else t.pts[0] for t in tails]
-                    oldPieces = len(chain) + len(tails)
+                    # each tail as its chain of up to three unbranched pieces from the via, so
+                    # the moved via can join it further along instead of doubling back; the
+                    # chain stops before a piece other copper of the net touches
+                    tailChains = []
+                    for t, l2 in tails:
+                        pieces, pts, cur = [t], [v], v
+                        while True:
+                            last = pieces[-1]
+                            nxt = last.pts[1] if math.dist(last.pts[0], cur) < 1e-4 else last.pts[0]
+                            pts.append(nxt)
+                            cur = nxt
+                            more = self.tracksAt(r, cur, l2, {p.iid for p in pieces})
+                            if (len(pieces) >= 3 or len(more) != 1 or self.padUnder(c.net, l2, cur) is not None
+                                    or self.joinedByOthers(more[0], r)):
+                                break
+                            pieces.append(more[0])
+                        tailChains.append((l2, pieces, pts))
+                    oldPieces = len(chain) + sum(len(ps) for _, ps, _ in tailChains)
                     minx, miny, maxx, maxy = pad.poly.bounds
                     axis = ((1, 0), (-1, 0)) if maxx - minx >= maxy - miny else ((0, 1), (0, -1))
                     diag = ((1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -1983,26 +2437,34 @@ class Router:
                             new = [self.viaItem(c.net, nv, rule, rid),
                                    self.trackItem(c.net, layer, ctr, nv, chain[0].width, rule.clearance, rid)]
                             ok = True
-                            for t, fe in zip(tails, farEnds):
-                                legs = None
-                                for corner in self.legs(nv, fe):
-                                    path = [nv, fe] if corner is None else [nv, corner, fe]
-                                    if all(a == b or not self.check(self.trackItem(c.net, other, a, b, t.width, rule.clearance, rid),
-                                                                     ignore={via.iid, t.iid}) for a, b in zip(path, path[1:])):
-                                        legs = path
+                            dropped = []
+                            for l2, pieces, pts in tailChains:
+                                w = pieces[0].width
+                                ign = {via.iid} | {p.iid for p in pieces}
+                                found = None
+                                for j in range(len(pts) - 1, 0, -1):   # the farthest point first
+                                    for corner in self.legs(nv, pts[j]):
+                                        path = [nv, pts[j]] if corner is None else [nv, corner, pts[j]]
+                                        if all(a == b or not self.check(self.trackItem(c.net, l2, a, b, w, rule.clearance, rid),
+                                                                         ignore=ign) for a, b in zip(path, path[1:])):
+                                            found = (j, path)
+                                            break
+                                    if found:
                                         break
-                                if legs is None:
+                                if found is None:
                                     ok = False
                                     break
-                                new += [self.trackItem(c.net, other, a, b, t.width, rule.clearance, rid)
-                                        for a, b in zip(legs, legs[1:]) if a != b]
+                                j, path = found
+                                dropped += pieces[:j]
+                                new += [self.trackItem(c.net, l2, a, b, w, rule.clearance, rid)
+                                        for a, b in zip(path, path[1:]) if a != b]
                             if not ok or len(new) - 1 > oldPieces:
                                 continue
-                            ignore = {via.iid} | {t.iid for t in chain} | {t.iid for t in tails}
+                            ignore = {via.iid} | {t.iid for t in chain} | {p.iid for _, ps, _ in tailChains for p in ps}
                             if any(self.check(it, ignore=ignore) for it in new) or self.viaSpacing(new + [
                                     self.sp.items[i] for i in r.items if self.sp.items[i].kind == "via" and i != via.iid]):
                                 continue
-                            self.swapItems(r, [via] + chain + tails, new)
+                            self.swapItems(r, [via] + chain + dropped, new)
                             moved += 1
                             done = True
                             break
@@ -2103,7 +2565,7 @@ class Router:
                      for p in (padL, padF)}
             items = {n: [self.escapeItem(n, layer, a, b, rule) for a, b in zip(q, q[1:])]
                      for n, q in paths.items()}
-            if any(self.check(it) for its in items.values() for it in its) \
+            if any(self.blocking(it) for its in items.values() for it in its) \
                     or not self.pairClear(items[padL.net], items[padF.net]):
                 continue
             ends = [q[-1] for q in paths.values()]
@@ -2237,6 +2699,17 @@ class Router:
         return [fp.courtyard for ref, fp in self.m.footprints.items()
                 if fp.courtyard is not None and self.gridArray(ref) is not None]
 
+    def gridArea(self):
+        """Board raster: inside the courtyard of a ball grid."""
+        if getattr(self, "_gridArea", None) is None:
+            sp = self.sp
+            self._gridArea = np.zeros((sp.H, sp.W), bool)
+            for crt in self.gridCourtyards():
+                win, mask = sp.rasterMask(crt)
+                i0, j0, i1, j1 = win
+                self._gridArea[i0:i1, j0:j1] |= mask
+        return self._gridArea
+
     def pairEscape(self, padL, padF, rule):
         """How a pair leaves a ball grid when its two balls sit side by side across the
         outer two rings: the outer ball's net runs straight out; the inner ball's net takes
@@ -2275,7 +2748,7 @@ class Router:
                  inner.net: [I, G, (O[0] + s[0] * half + u[0] * reach, O[1] + s[1] * half + u[1] * reach)]}
         items = {n: [self.escapeItem(n, layer, a, b, rule) for a, b in zip(p, p[1:])]
                  for n, p in paths.items()}
-        hits = [o for its in items.values() for it in its for o in self.check(it)]
+        hits = [o for its in items.values() for it in its for o in self.blocking(it)]
         if hits or not self.pairClear(items[outer.net], items[inner.net]):
             what = ", ".join(sorted({f"{self.netName.get(o.net, 'no net')} {o.kind}"
                                      + (f" {o.pad.ref}.{o.pad.num}" if o.kind == "pad" else "")
@@ -2331,7 +2804,7 @@ class Router:
         win = sp.winFor((min(xs), min(ys), max(xs), max(ys)), winPad)
         # the centreline keeps clear of everything, the four pads included: each track
         # leaves its pad on its own legs, so the pair never runs along a partner's pad
-        cost, viaok, wideOk, _ = self.buildCost(lead, crule, win, layers, [], [], False, extraMargin,
+        cost, viaok, wideOk, _ = self.buildCost(lead, crule, win, layers, [], [], self.movable, extraMargin,
                                                       ownNets=(-1,), ownPads=srcItems + dstItems)
         i0, j0, i1, j1 = win
         cy, cx = sp.cellCenters(win)
@@ -2376,7 +2849,7 @@ class Router:
             need = half + rule.width / 2 + rule.clearance + 2 * k.grid
             for li, l in enumerate(layers):
                 if all(l in it.layers for it in items):
-                    m[li] = disk & (self.clearDist(0, l, win, rule.clearance, nets=(-1,)) >= need)
+                    m[li] = disk & (self.clearDist(0, l, win, rule.clearance, fixedOnly=self.movable, nets=(-1,)) >= need)
             stages.append(int(m.sum()))
             m &= cost >= 0
             stages.append(int(m.sum()))
@@ -2711,6 +3184,12 @@ class Router:
             return None
         itemsA, itemsB = laid
         bad = [it for it in itemsA + itemsB if self.check(it)]
+        if self.movable and bad:
+            # a movable search may run through the designer's copper: those pieces are its
+            # price (nudged aside by the caller); anything else still fails the pair
+            hit = [o for it in bad for o in self.check(it)]
+            if all(o.kind in ("track", "via") and o.route < 0 and self.nudgeable(o.route) for o in hit):
+                bad = []
         if bad or self.viaSpacing(itemsA) or self.viaSpacing(itemsB) or not self.pairClear(itemsA, itemsB):
             if os.environ.get("HR_TRACE_PAIR"):
                 close = [(round(a.geom.distance(b.geom), 3), a.pts, b.pts) for a in itemsA for b in itemsB
@@ -2732,6 +3211,16 @@ class Router:
                 or lead.pairTried:
             return False
         lead.pairTried = follow.pairTried = True
+        laid = self.layPairEscaped(lead, follow, layers, winPads, viaMm)
+        if laid is None:
+            return False
+        self.commitPair(lead, laid[0])
+        self.commitPair(follow, laid[1])
+        return True
+
+    def layPairEscaped(self, lead, follow, layers, winPads, viaMm):
+        """Both nets' items for a pair, out of its pins first where they need it (a BGA's
+        balls, a row of pins), or None; nothing is committed."""
         holder = lead if lead.escapes is not None else follow if follow.escapes is not None else None
         reserved = holder is not None
         if holder is not None:
@@ -2775,11 +3264,34 @@ class Router:
                 at = ", ".join(sorted({(lead.a if end == 0 else lead.b).ref for end in esc}))
                 self.log(f"pair {lead.net}/{follow.net}: escaped the pins of {at}"
                          f"{'' if laid else '; no pair from there'}")
-        if laid is None:
+        return laid
+
+    def routePairNudged(self, lead, follow, layers, winPads, viaMm=None):
+        """routePair's search once more, the designer's copper passable at a price; the
+        pieces the pair then runs into are nudged aside (Router.nudge). Tried once."""
+        if not self.k.nudge or lead.pairNudgeTried or lead.routed or follow.routed:
             return False
-        self.commitPair(lead, laid[0])
-        self.commitPair(follow, laid[1])
-        return True
+        lead.pairNudgeTried = follow.pairNudgeTried = True
+        self.movable = True
+        try:
+            laid = self.layPairEscaped(lead, follow, layers, winPads, viaMm)
+        finally:
+            self.movable = False
+        # the pieces this pair runs into, from its own items (the search tried several)
+        hits = {o.route for it in (laid[0] + laid[1] if laid else []) for o in self.check(it)}
+        if laid is None or not hits or len(hits) > self.k.nudgeMaxPieces or not all(self.nudgeable(r) for r in hits):
+            if os.environ.get("HR_TRACE_PAIR"):
+                self.log(f"pair {lead.net}/{follow.net}: movable search " + ("found no pair" if laid is None else
+                         f"would nudge {len(hits)} piece(s), {sum(self.nudgeable(r) for r in hits)} nudgeable"))
+            return False
+
+        def place():
+            if any(self.check(it) for it in laid[0] + laid[1]):
+                return None
+            self.commitPair(lead, laid[0])
+            self.commitPair(follow, laid[1])
+            return [lead.rid, follow.rid]
+        return self.nudge(hits, place, self.log)
 
     def findPair(self, lead, follow, layers, winPads, viaMm):
         """Both nets' items for a pair laid together, or None. When the cheapest
@@ -3131,6 +3643,7 @@ class Router:
         return grown
 
     SHORT_FLAT_MM = 0.4   # a flat this short between two bends reads as part of one corner
+    MAX_CUTS = 50         # corners cut per route at most
 
     def chamferCorners(self):
         """Right-angle corners cut the way a person draws them, with two 45-degree bends: a
@@ -3142,7 +3655,9 @@ class Router:
         for r in list(self.routes.values()):
             if r.paired or r.conn.kind not in ("sig", "pwr"):
                 continue
-            while self.cornerToCut(r):
+            for _ in range(self.MAX_CUTS):   # each cut shortens the route, so this ends
+                if not self.cornerToCut(r):
+                    break
                 cut += 1
         return cut
 
@@ -3201,6 +3716,11 @@ class Router:
                 pts = [q for k, q in enumerate(pts) if k == 0 or math.dist(q, pts[k - 1]) > 1e-3]
                 made = [self.trackItem(r.conn.net, layer, p, q, a.width, a.clearance, r.rid)
                         for p, q in zip(pts, pts[1:])]
+                # only a cut that shortens the route: a corner of two legs past a flat can
+                # otherwise come back longer, and be cut again for ever
+                old = sum(math.dist(*self.sp.items[r.items[i]].pts) for i in used)
+                if sum(math.dist(p, q) for p, q in zip(pts, pts[1:])) > old - 1e-3:
+                    continue
                 if any(self.check(it, ignore=tuple(r.items[i] for i in used)) for it in made):
                     continue
                 self.replaceTracks(r, used, made)
@@ -3482,17 +4002,18 @@ class Router:
         ii, jj, d = ii[keep], jj[keep], d[keep]
         return [sp.toMm(ii[x] + a0, jj[x] + b0) for x in np.argsort(d)[:n]]
 
-    def returnVias(self, net="GND", reach=1.5, placeMm=2.0):
+    def returnVias(self, net="GND", reach=1.5, placeMm=2.0, ownOnly=True):
         """A plane via next to every signal via that has none within reach (placed within
         placeMm, as near as the pad gap allows): the return current of a track that changes
-        layers changes planes there too."""
+        layers changes planes there too. ownOnly: only beside the vias this run laid (the
+        designer's vias are theirs)."""
         sp = self.sp
         ok = self.stitchMask(net)
         nid = self.netId[net]
         gnd = [it.pts[0] for it in sp.items.values() if it.kind == "via" and it.net == nid]
         added = 0
         for it in list(sp.items.values()):
-            if it.kind != "via" or it.net == nid:
+            if it.kind != "via" or it.net == nid or (ownOnly and it.route not in self.routes):
                 continue
             x, y = it.pts[0]
             if any(math.dist(g, (x, y)) <= reach for g in gnd):
@@ -3534,7 +4055,8 @@ class Router:
             return "ok", None
         mate = conn.pairMate
         if mate is not None and not negotiate and not mate.routed and not self.connected(mate) \
-                and self.routePair(conn, mate, layers, winPads, viaMm):
+                and (self.routePair(conn, mate, layers, winPads, viaMm)
+                     or self.routePairNudged(conn, mate, layers, winPads, viaMm)):
             return "ok", self.routes[conn.rid]
         self.forbidVias = []
         for extra in (0.0, 0.03, 0.03):
@@ -3563,5 +4085,10 @@ class Router:
             fixedHit = [o for o in bad if o.kind not in ("track", "via") or (o.route < 0 and o.route not in soft)]
             if negotiate and victims and not fixedHit:
                 return "conflict", (res, items, victims)
+            if negotiate and self.k.nudge and fixedHit and all(o.kind in ("track", "via") for o in fixedHit):
+                pieces = {o.route for o in fixedHit}
+                if len(pieces) <= self.k.nudgeMaxPieces and all(self.nudgeable(r) for r in pieces) \
+                        and (conn.cid, frozenset(pieces)) not in self.nudgeRefused:
+                    return "nudge", (res, items, victims, pieces)
             # raster error against fixed copper: retry with a wider margin
         return "fail", None
