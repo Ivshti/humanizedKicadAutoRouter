@@ -208,6 +208,9 @@ static void nodesDone(void) {
 // lowC and left: layers x th x tw. Returns 0 if out of memory.
 #define TILE 8
 #define FAR_LEFT 1e30f
+// a cell whose bound is this high has no way to the targets even over the tile grid: the
+// search does not open it (and ends at once when that is true of every source)
+#define CUT_OFF 1e29f
 int leftBound(int L, int H, int W, const float *cost, const uint8_t *viaok, float viaCost,
                float viaCostFar, const uint8_t *target, float *lowC, float *left) {
   const int th = (H + TILE - 1) / TILE, tw = (W + TILE - 1) / TILE;
@@ -347,7 +350,8 @@ int astarBounded(int L, int H, int W, const float *cost, const uint8_t *viaok, f
     nd[n].par = -1;
     nd[n].tag = no << 5 | 8;
     int yx = (int)(n % plane), y = yx / W, x = yx % W;
-    openPush(useH ? EST((int)(n / plane), x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0, n);
+    const float est = useH ? EST((int)(n / plane), x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0;
+    if (est < CUT_OFF) openPush(est, n);
   }
   int32_t end = -1;
   int64_t expanded = 0;
@@ -387,7 +391,8 @@ int astarBounded(int L, int H, int W, const float *cost, const uint8_t *viaok, f
         o->g = ng;
         o->par = n;
         o->tag = no << 5 | (uint32_t)d;
-        openPush(ng + (useH ? EST(l, nx, ny, octile(nx, ny, tx0, ty0, tx1, ty1)) : 0), m);
+        const float est = useH ? EST(l, nx, ny, octile(nx, ny, tx0, ty0, tx1, ty1)) : 0;
+        if (est < CUT_OFF) openPush(ng + est, m);
       }
     }
     if (viaok[yx]) {
@@ -404,7 +409,8 @@ int astarBounded(int L, int H, int W, const float *cost, const uint8_t *viaok, f
           o->g = ng;
           o->par = n;
           o->tag = no << 5 | 8;
-          openPush(ng + (useH ? EST(k, x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0), m);
+          const float est = useH ? EST(k, x, y, octile(x, y, tx0, ty0, tx1, ty1)) : 0;
+          if (est < CUT_OFF) openPush(ng + est, m);
         }
       }
       if (tvia && tvia[yx]) {
