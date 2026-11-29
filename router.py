@@ -548,7 +548,6 @@ class Router:
         hard = k.thermalHard and not plane
         nearPad = u8(padDist < 0.3) if hard else None
         escape = u8(escape)
-        fronts = list(self.frontsIn(win))
         for li, l in enumerate(layers):
             dAll = np.ascontiguousarray(self.clearDist(nid, l, win, rule.clearance, nets=nets, need=rW), np.float32)
             # negotiation: routes in the way will be ripped, so width is judged against fixed
@@ -557,7 +556,7 @@ class Router:
                                                        need=rW), np.float32) if negotiate else None
             frontNear = None
             front = np.zeros((h, w), bool)
-            for fl, cells in fronts:
+            for fl, cells in self.frontsIn(win):   # one zone's cells at a time: each is window-sized
                 if fl == l:
                     front |= cells
             if front.any():   # a keep-out: the track's edge, not its centre, stays out
@@ -601,7 +600,7 @@ class Router:
         viaok = dAny >= rv + rule.clearance + m
         viaok &= ~sp.viaKeep[i0:i1, j0:j1]
         front = np.zeros((h, w), bool)
-        for _, cells in fronts:
+        for _, cells in self.frontsIn(win):
             front |= cells
         if front.any():
             viaok &= edtNear(front, sp.capCells(rv + m)) * g >= rv + m
