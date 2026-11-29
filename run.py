@@ -62,12 +62,13 @@ def viaMmFor(c, k):
 BEST_EVERY_S = 3.0   # how often negotiation counts what is open, to keep its best state
 
 
-def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None):
+def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None, stallS=None):
     """Push and shove at route granularity: a connection that cannot get through may cross
     other routes at a price; those are ripped and go back on the queue. Bounded by the
     deadline and by maxRounds attempts per connection. Ripping can leave more open than it
     joins, so the state with the fewest open connections is kept and put back at the end:
-    negotiation never ends worse than it started."""
+    negotiation never ends worse than it started. stallS: stop once that long has gone by
+    without a new best."""
     k = router.k
     rounds = 0
     attempts = Counter()
@@ -76,7 +77,7 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None):
     queued = {id(c): c for c in queue if c.kind == "gnd" and c.net == "GND"}
     scored += list(queued.values())
     bestOpen, best = router.openCount(scored), router.snapshot()
-    lastCount = time.perf_counter()
+    lastCount = lastBest = time.perf_counter()
     while queue:
         if deadline and time.perf_counter() > deadline:
             log("negotiation: deadline reached")
@@ -85,7 +86,10 @@ def negotiate(router, queue, log, maxRounds=40, deadline=None, winPads=None):
             lastCount = time.perf_counter()
             n = router.openCount(scored)
             if n < bestOpen:
-                bestOpen, best = n, router.snapshot()
+                bestOpen, best, lastBest = n, router.snapshot(), lastCount
+            elif stallS and lastCount - lastBest > stallS:
+                log(f"negotiation: no better state for {stallS:.0f} s ({bestOpen} open), stopping")
+                break
         rounds += 1
         c = queue.pop(0)
         if c.routed and router.connected(c):
@@ -171,8 +175,10 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
         f"{len(failed)} failed: {Counter(c.kind for c in failed)}; {deferred} GND pads left to the pour"
         + (f"; {relaxed} block connections had to leave their parts' layer" if relaxed else ""))
     # GND pads the fanout could not reach are left to the outer pour; they are judged by DRC
+    # a fight that has stopped paying leaves its time to the rescue rounds
+    stall = max(30.0, 0.15 * (deadline - t0)) if deadline else None
     rounds = negotiate(router, [c for c in failed if not (c.kind == "gnd" and c.net == "GND")],
-                       log, maxRounds, deadline)
+                       log, maxRounds, deadline, stallS=stall)
     # a ripped route may have been holding other pads together than its own two
     unrouted = reconnect(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")],
                          log, deadline)
@@ -186,6 +192,9 @@ def routeAll(router, conns, bundles, block, log, maxRounds=40, deadline=None):
                              log, deadline)
         log(f"layer lock: {len(locked)} block connections allowed onto the other layer, "
             f"{sum(1 for c in locked if not router.connected(c))} still unrouted")
+    if unrouted and deadline:
+        unrouted = rescue(router, [c for c in conns if not (c.kind == "gnd" and c.net == "GND")], log,
+                          deadline)
     log(f"negotiation: {rounds} rounds, {len(unrouted)} unrouted: "
         + ", ".join(f"{c.net}:{c.a.ref}.{c.a.num}->{(c.b.ref + '.' + c.b.num) if c.b else 'plane'}"
                     for c in unrouted[:30]))
@@ -558,6 +567,37 @@ def audit(router, log, phase):
                         f"{r.conn.b.ref + '.' + r.conn.b.num if r.conn.b else 'plane'}" if r else "no route"
                 log(f"probe {phase} ({x},{y}): {it.kind} net {router.netName.get(it.net, it.net)} "
                     f"layers {it.layers} pts {it.pts} route {it.route} ({owner}) tag {it.tag!r}")
+
+
+# the last open connections are tried again under other settings, each a short push and
+# shove that keeps its best state: (name, knob overrides, search windows)
+RESCUES = [
+    ("cheap vias, no corridors", dict(viaMm=2.0, otherLayerMult=1.0, corridorOut=1.0, farViaMult=1.0), None),
+    ("tight raster margin", dict(margin=0.0), None),
+    ("whole-board windows", dict(viaMm=2.0, corridorOut=1.0), (2.0, 6.0, 25.0, 400.0)),
+]
+
+
+def rescue(router, conns, log, deadline):
+    """Rescue rounds for what push and shove left open; returns what is still open."""
+    k = router.k
+    for name, knobs, winPads in RESCUES:
+        apart = [c for c in conns if not router.connected(c)]
+        left = deadline - time.perf_counter()
+        if not apart or left < 5:
+            break
+        saved = {key: getattr(k, key) for key in knobs}
+        for key, val in knobs.items():
+            setattr(k, key, val)
+        try:
+            negotiate(router, list(apart), log, maxRounds=8,
+                      deadline=time.perf_counter() + left / 2, winPads=winPads)
+        finally:
+            for key, val in saved.items():
+                setattr(k, key, val)
+        now = sum(1 for c in conns if not router.connected(c))
+        log(f"rescue ({name}): {len(apart)} -> {now} open")
+    return [c for c in conns if not router.connected(c)]
 
 
 def reconnect(router, conns, log, deadline=None):
