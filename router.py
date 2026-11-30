@@ -68,8 +68,9 @@ class Knobs:
     pinLaneMult: float = 6.0     # ... costs other connections this much more (power rings round a
                                  # QFN walled its pins in: CoreOne's xCORE-200, the Nano v3's P4)
     innerPlanes: int = -1        # a board with no inner zones of its own: how many of the default
-                                 # stack's plane layers to keep (-1 all: S/G/G/S on four layers;
-                                 # 1: S/G/S/S, In2 routed as a person does on a dense board)
+                                 # stack's plane layers to keep (-1: one on four layers, S/G/S/S, In2
+                                 # routed as a person does on a dense board: 7 PCBench boards 160 ->
+                                 # 75 open, none worse; all of them on six or more)
     bgaFanout: bool = True       # before routing, every inner ball of a ball grid whose net leaves
                                  # it gets its via (a dogbone), as a person fans a BGA out first
     viaPadFloorMm: float = 0.0   # the design rules' via-to-pad physical clearance: every via,
@@ -288,8 +289,8 @@ class Router:
         planeLayers = getattr(model, "planeLayers", None)
         if planeLayers is None:
             layers = defaultPlaneLayers(self.NL)
-            if self.k.innerPlanes >= 0:
-                layers = layers[:self.k.innerPlanes]   # the rest carry signals
+            keep = self.k.innerPlanes if self.k.innerPlanes >= 0 else (1 if self.NL == 4 else len(layers))
+            layers = layers[:keep]   # the rest carry signals
             planeLayers = {l: {self.gnd} for l in layers}
         self.planeLayers = planeLayers
         self.signalLayers = [l for l in PHYSICAL if l not in planeLayers]   # stack order
