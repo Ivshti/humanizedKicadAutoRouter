@@ -268,6 +268,7 @@ def loadModel(board, proPath):
     model.copperLayers = board.GetCopperLayerCount()
     model.minTrack = float(rules.get("min_track_width") or 0.0)
     model.copper = copperDrawings(board)
+    model.keepouts += maskOpenings(board)
     model.outlineGuessed = outlineGuessed
     ds = board.GetDesignSettings()
     model.viaHeight = bool(ds.m_UseHeightForLengthCalcs)
@@ -347,6 +348,28 @@ def copperDrawings(board):
                 continue
             net = d.GetNetname() if hasattr(d, "GetNetname") else ""
             out.append((shape, (l,), str(net or "")))
+    return out
+
+
+def maskOpenings(board):
+    """Solder mask openings drawn as graphics (a logo, a test field) on F.Mask/B.Mask: copper
+    under one is bared, so a track there bridges to whatever else the opening bares. As
+    track keep-outs on the copper layer beneath; a footprint's own drawing lets the nets of
+    its own pads through. [Keepout]"""
+    out = []
+    owners = [(d, frozenset()) for d in board.GetDrawings()]
+    for fp in board.GetFootprints():
+        nets = frozenset(str(p.GetNetname()) for p in fp.Pads() if p.GetNetname())
+        owners += [(d, nets) for d in fp.GraphicalItems()]
+    for d, nets in owners:
+        for mk, kl, l in ((pcbnew.F_Mask, pcbnew.F_Cu, F), (pcbnew.B_Mask, pcbnew.B_Cu, B)):
+            if not d.IsOnLayer(mk):
+                continue
+            sps = pcbnew.SHAPE_POLY_SET()
+            d.TransformShapeToPolygon(sps, mk, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+            shape = polySetToShapely(sps)
+            if shape is not None and not shape.is_empty:
+                out.append(Keepout(shape, [l], True, False, False, "mask opening", nets))
     return out
 
 

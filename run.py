@@ -28,7 +28,7 @@ from boardModel import (B, F, INNER_KICAD, KICAD_LAYERS, LAYER_BY_NAME, LAYER_NA
                         boardPlanes, detach, existingCopper, fillZones, innerPlaneFills, loadModel,
                         planeLayersOf, polySetToShapely, readAreaTrackRules, readCourtyardClearances,
                         readLayerNets, readSkewRules, readViaPadClearance, ripCopper)
-from emit import addPlanes, runDrc, writeItem, writeRoutes
+from emit import addPlanes, guardMaskOpenings, runDrc, writeItem, writeRoutes
 from corridors import Corridors, splitBundles
 from flowcheck import squeezes
 from router import Knobs, Router, ipcWidth
@@ -278,6 +278,7 @@ def finishBoard(board, router, model, keepZones, conns, keepTracks=(), innerGnd=
     modes = [z.GetIslandRemovalMode() for z in own]
     for z in own:
         z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+    guardMaskOpenings(board, router.gnd)
     added = addPlanes(board, model.outline, planes, removeIslands=False)
     if router.k.stitch:
         nSt, bare, stranded = stitchPours(board, router, conns, openPour=openPour)

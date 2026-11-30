@@ -50,6 +50,49 @@ def writeRoutes(board, router):
     return count["track"], count["via"]
 
 
+def guardMaskOpenings(board, net):
+    """A pad with a clearance of its own smaller than its solder mask opening (TCKB's LEDs:
+    0.02 mm, opening 0.1 mm) lets KiCad fill a pour right up to it, inside the opening: a
+    mask bridge. Each such pad of another net on an outer layer gets a no-pour rule area
+    of its opening plus 0.01 mm. Returns how many were added (none twice)."""
+    have = {z.GetZoneName() for z in board.Zones() if z.GetIsRuleArea()}
+    added = 0
+    for fp in board.GetFootprints():
+        for pd in fp.Pads():
+            if pd.GetNetname() == net:
+                continue
+            own = pd.GetLocalClearance()
+            for kl, mk in ((pcbnew.F_Cu, pcbnew.F_Mask), (pcbnew.B_Cu, pcbnew.B_Mask)):
+                if not pd.IsOnLayer(kl) or own is None:
+                    continue
+                opening = pd.GetSolderMaskExpansion(mk)
+                name = f"no pour: {fp.GetReference()}.{pd.GetNumber()} mask opening"
+                if own >= opening or name in have:
+                    continue
+                sps = pcbnew.SHAPE_POLY_SET()
+                pd.TransformShapeToPolygon(sps, kl, opening + int(0.01 * NM), int(0.005 * NM), pcbnew.ERROR_OUTSIDE)
+                if sps.OutlineCount() == 0:
+                    continue
+                z = pcbnew.ZONE(board)
+                z.SetIsRuleArea(True)
+                z.SetDoNotAllowZoneFills(True)
+                z.SetDoNotAllowTracks(False)
+                z.SetDoNotAllowVias(False)
+                z.SetDoNotAllowPads(False)
+                z.SetDoNotAllowFootprints(False)
+                z.SetLayer(kl)
+                z.SetZoneName(name)
+                hull = sps.Outline(0)
+                o = z.Outline()
+                o.NewOutline()
+                for i in range(hull.PointCount()):
+                    o.Append(hull.CPoint(i).x, hull.CPoint(i).y)
+                board.Add(z)
+                have.add(name)
+                added += 1
+    return added
+
+
 def addPlanes(board, outline, planes, removeIslands=True):
     """planes: [(layerIndex, netName, thermal)] covering the whole board outline. A pour
     on an outer layer keeps clear of other nets' pads by at least the widest solder mask
