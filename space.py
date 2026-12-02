@@ -332,6 +332,17 @@ class Space:
                 if dh < holeToHole - 1e-4:
                     bad.append(other)
                     continue
+            # copper to a via's drill keeps the board's hole clearance, whether or not the via
+            # keeps a ring on this layer (KiCad drops unused inner rings and measures the hole)
+            if other.net != net or net == HARD:
+                if other.kind == "via" and not isVia and \
+                        geom.distance(Point(other.pts[0])) - other.drill / 2 < holeClearance - 1e-4:
+                    bad.append(other)
+                    continue
+                if isVia and other.kind in ("track", "pad") and \
+                        other.geom.distance(Point(geom.centroid)) - drill / 2 < holeClearance - 1e-4:
+                    bad.append(other)
+                    continue
             if isVia and other.kind == "pad" and other.smd:
                 if geom.intersects(other.geom):
                     bad.append(other)
