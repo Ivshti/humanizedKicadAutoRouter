@@ -772,6 +772,7 @@ def cutOffGndPads(board, router, net=None):
 GUARD_MM = 0.4   # tracks of the routes that walled a pad's pour in keep this far off it
 
 
+COARSE = 4      # the stitching tests pour pieces at every fourth cell (Space.coarseMask)
 GUARD_S = 30.0   # the most one walled-off pad's re-lay may take
 STRANDED_S = 120.0   # the most one round of fanning stranded GND pads out may take
 
@@ -868,10 +869,11 @@ def stitchPours(board, router, conns, net=None, openPour=True):
     for layer, piece in pieces:
         if layer not in (F, B):   # the open-pour grid is for the outer pours
             continue
-        room = piece.buffer(-(rv + 0.1))
+        # coarse (every fourth cell), the shrink grown to match: a via spot stays in the pour
+        room = piece.buffer(-(rv + 0.1 + COARSE * sp.g))
         if room.is_empty:
             continue
-        win, mask = sp.rasterMask(room)
+        win, mask = sp.coarseMask(room, COARSE)
         if mask.size:
             i0, j0, i1, j1 = win
             inPour[i0:i1, j0:j1] |= mask
@@ -890,7 +892,10 @@ def stitchPours(board, router, conns, net=None, openPour=True):
                 mask_ok = relaxed
             else:
                 mask_ok = ok
-            win, mask = sp.rasterMask(room)
+            inner = room.buffer(-COARSE * sp.g) if room.area > 4.0 else None
+            # a small piece is tested at every cell: it may have only a few
+            win, mask = sp.coarseMask(inner, COARSE) if inner is not None and not inner.is_empty \
+                else sp.rasterMask(room)
             i0, j0, i1, j1 = win
             ii, jj = np.nonzero(mask & mask_ok[i0:i1, j0:j1])
             cands = [sp.toMm(i + i0, j + j0) for i, j in zip(ii, jj)]

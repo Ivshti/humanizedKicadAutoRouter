@@ -106,6 +106,19 @@ class Space:
         ys, xs = self.cellCenters(win)
         return win, shapely.contains_xy(g, xs, ys)
 
+    def coarseMask(self, geom, step=4):
+        """rasterMask tested at every step-th cell and spread over the cells between: step^2
+        times fewer point tests, at most step cells out along an edge. For big areas a
+        caller then checks exactly (a pour piece the stitching picks via spots in)."""
+        win = self.winFor(geom.bounds, self.g)
+        h, w = max(win[2] - win[0], 0), max(win[3] - win[1], 0)
+        if not h or not w:
+            return win, np.zeros((h, w), bool)
+        shapely.prepare(geom)
+        ys, xs = self.cellCenters(win)
+        coarse = shapely.contains_xy(geom, xs[::step, ::step], ys[::step, ::step])
+        return win, np.repeat(np.repeat(coarse, step, axis=0), step, axis=1)[:h, :w]
+
     def segMask(self, p1, p2, radius):
         (x1, y1), (x2, y2) = p1, p2
         win = self.winFor((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), radius + self.g)
