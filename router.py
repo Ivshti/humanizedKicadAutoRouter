@@ -2548,7 +2548,7 @@ class Router:
                 it = self.sp.items[i]
                 if it.kind not in ("track", "via"):
                     continue
-                for o in self.check(it):
+                for o in self.check(it, ignore={i}):
                     if o.kind not in ("track", "via") or (o.iid, i) in seen:
                         continue
                     seen.add((i, o.iid))
@@ -3968,18 +3968,19 @@ class Router:
             r.oldItems = [self.sp.items[i] for i in r.items]
             self.rip(r.rid)
         lead.pairTried = follow.pairTried = False
-        new = []
+        mark = self.nextRid
         for c in (lead, follow):
-            st, rt = self.route(c, layers, winPads, viaMm=viaMm)
-            if st != "ok" or rt is None:
+            # routing the lead lays the pair together: the follow is then routed already
+            if not self.connected(c) and self.route(c, layers, winPads, viaMm=viaMm)[0] != "ok":
                 break
-            new.append(rt)
-        if len(new) == 2:
+        if all(self.connected(c) and c.rid in self.routes for c in (lead, follow)):
             vAfter, after = self.pairState(lead, follow)
             if (vAfter < vBefore and after >= before - 0.1) or (vAfter <= vBefore and after > before + 0.1):
                 return True
-        for rt in new:
-            self.rip(rt.rid)
+        # not better: everything this try laid comes up (both wires, when they were laid
+        # together), and the pair goes back as it was
+        for rid in sorted((r for r in self.routes if r >= mark), reverse=True):
+            self.rip(rid)
         for r in old:
             self.restore(r)
         return False

@@ -120,8 +120,38 @@ def attempt(pin, how):
     return failures
 
 
-def main():
+def relayRejected():
+    """A pair laid together, then laid again by repairPair: the same board gives the same
+    pair, which is no better, so the re-lay is turned down. Both nets must be left with
+    their one route each and nothing of the try on the board (the follow's new wire, laid
+    with the lead, once stayed on top of the restored original)."""
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "pair.kicad_pcb")
+    b = board(path, 0.8)
+    model = loadModel(b, path.replace(".kicad_pcb", ".kicad_pro"))
+    model.planes = {}
+    router = Router(model, Knobs(), lambda m: None)
+    conns, _, _ = plan(model, router, lambda m: None, [])
+    lead = next(c for c in conns if c.pairMate is not None and c.pairLeader is None)
+    follow = lead.pairMate
+    if not router.routePair(lead, follow, layersFor(lead), winPadsFor(lead), viaMmFor(lead, router.k)):
+        return ["relay: the pair was not laid together"]
+    kept = router.repairPair(lead, follow, layersFor(lead), winPadsFor(lead), viaMmFor(lead, router.k))
     failures = []
+    for c in (lead, follow):
+        n = sum(1 for r in router.routes.values() if r.conn is c)
+        if n != 1:
+            failures.append(f"relay ({'kept' if kept else 'turned down'}): {c.net} has {n} routes")
+    clash = [it for it in router.sp.items.values() if it.kind in ("track", "via")
+             and router.sp.violations(it.net, it.layers, it.geom, it.clearance, isVia=it.kind == "via",
+                                      drill=it.drill, ignore={it.iid})]
+    if clash:
+        failures.append(f"relay: {len(clash)} pieces of the pair clash")
+    return failures
+
+
+def main():
+    failures = relayRejected()
     # near-square pads: nothing to escape along, the side retry has to find the way
     failures += attempt(0.4, ("keeps the polarity", "square pads: laid, but not by the side retry "
                                                     "(the cheapest centreline should not lay)"))
