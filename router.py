@@ -2541,6 +2541,23 @@ class Router:
                         bad += 1
                         log(f"audit {phase}: {where} touches only {sorted({(o.kind, o.route, o.tag) for o in touching})}; "
                             f"nodes {r.nodes} parents {sorted(r.parents)}")
+        # and copper of this run that breaks clearance to another net's (each pair once)
+        seen = set()
+        for rid, r in self.routes.items():
+            for i in r.items:
+                it = self.sp.items[i]
+                if it.kind not in ("track", "via"):
+                    continue
+                for o in self.check(it):
+                    if o.kind not in ("track", "via") or (o.iid, i) in seen:
+                        continue
+                    seen.add((i, o.iid))
+                    bad += 1
+                    if bad <= 20:
+                        owner = self.routes.get(o.route)
+                        log(f"audit {phase}: clash {r.conn.net} {it.kind} {it.layers} {it.pts} (route {rid}, "
+                            f"tag {it.tag!r}) with {self.netName.get(o.net, o.net)} {o.kind} {o.pts} (route {o.route}"
+                            f"{', ' + owner.conn.net if owner else ''}, tag {o.tag!r})")
         return bad
 
     # ---- copper already on the board ----------------------------------------------------------
